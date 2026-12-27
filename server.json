@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.pyalwin/codemesh",
-  "description": "Intelligent code knowledge graph for AI coding agents — 71% cheaper, 72% faster",
+  "description": "Versioned, content-addressed code navigation index for AI coding agents",
   "repository": {
     "url": "https://github.com/pyalwin/codemesh",
     "source": "github"
   },
-  "version": "0.1.2",
+  "version": "2.0.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@pyalwin/codemesh",
-      "version": "0.1.2",
+      "version": "2.0.0",
       "transport": {
         "type": "stdio"
       },

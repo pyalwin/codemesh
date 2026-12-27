@@ -1,42 +1,47 @@
 /**
- * PageRank scoring via graphology.
- *
- * Builds an in-memory directed graph from SQLite nodes + edges,
- * computes PageRank centrality, and returns scores keyed by node ID.
- * Higher scores indicate more "important" nodes — ones that many
- * other nodes point to (via imports, calls, contains, etc.).
+ * Directed PageRank centrality scoring over the live MVCC graph.
+ * Computes hub importance for both files (via imports/co_changes) and symbols (via calls/extends).
  */
-import GraphModule from "graphology";
-import pagerankModule from "graphology-metrics/centrality/pagerank.js";
-// Handle CJS/ESM interop — these modules may expose .default at runtime
-const Graph = GraphModule.default ?? GraphModule;
-const pagerank = pagerankModule.default ?? pagerankModule;
-export async function computePageRank(storage) {
-    // 1. Query all file and symbol nodes from storage
-    const fileNodes = await storage.queryNodes({ type: "file" });
-    const symbolNodes = await storage.queryNodes({ type: "symbol" });
-    const allNodes = [...fileNodes, ...symbolNodes];
-    const graph = new Graph();
-    // 2. Add nodes
-    for (const node of allNodes) {
-        graph.addNode(node.id);
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const GraphModule = require("graphology");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const pagerankModule = require("graphology-metrics/centrality/pagerank");
+const DirectedGraphCtor = (GraphModule.DirectedGraph ?? GraphModule.default ?? GraphModule);
+const runPagerank = (pagerankModule.default ?? pagerankModule);
+export function computeLivePageRanks(store) {
+    const files = store.getFiles();
+    const symbols = store.getSymbols();
+    const edges = store.getEdges();
+    const graph = new DirectedGraphCtor({ multi: false, allowSelfLoops: false });
+    for (const f of files) {
+        graph.mergeNode(`file:${f.path}`);
     }
-    // 3. Add edges (calls, imports, contains, co_changes, etc.)
-    for (const node of allNodes) {
-        const edges = await storage.getEdges(node.id, "out");
-        for (const edge of edges) {
-            if (graph.hasNode(edge.toId) && !graph.hasEdge(edge.fromId, edge.toId)) {
-                graph.addEdge(edge.fromId, edge.toId);
-            }
+    for (const s of symbols) {
+        graph.mergeNode(s.id);
+    }
+    for (const e of edges) {
+        if (e.fromId === e.toId)
+            continue;
+        if (!graph.hasNode(e.fromId) || !graph.hasNode(e.toId))
+            continue;
+        graph.mergeDirectedEdge(e.fromId, e.toId);
+    }
+    const fileRanks = new Map();
+    const symbolRanks = new Map();
+    if (graph.order === 0)
+        return { fileRanks, symbolRanks };
+    const scores = runPagerank(graph, { alpha: 0.85, maxIterations: 50, tolerance: 1e-6 });
+    for (const [nodeId, score] of Object.entries(scores)) {
+        const rounded = Math.round(score * 1e6) / 1e6;
+        if (nodeId.startsWith("file:")) {
+            fileRanks.set(nodeId.slice(5), rounded);
+        }
+        else if (nodeId.startsWith("symbol:")) {
+            symbolRanks.set(nodeId, rounded);
         }
     }
-    // 4. Compute PageRank
-    const ranks = pagerank(graph, { getEdgeWeight: null });
-    // 5. Return as Map
-    const result = new Map();
-    graph.forEachNode((nodeId) => {
-        result.set(nodeId, ranks[nodeId] || 0);
-    });
-    return result;
+    return { fileRanks, symbolRanks };
 }
 //# sourceMappingURL=pagerank.js.map

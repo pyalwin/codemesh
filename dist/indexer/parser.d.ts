@@ -1,31 +1,17 @@
 /**
- * Tree-sitter based parser that extracts symbols, imports, and call
- * relationships from source files.
- */
-import type { SymbolKind } from "../graph/types.js";
-export interface ParsedSymbol {
-    name: string;
-    kind: SymbolKind;
-    lineStart: number;
-    lineEnd: number;
-    signature: string;
-    scopePath: string[];
-}
-export interface CallReference {
-    callee: string;
-    lineNumber: number;
-    scopePath: string[];
-}
-export interface ParseResult {
-    symbols: ParsedSymbol[];
-    imports: string[];
-    calls: CallReference[];
-}
-/**
- * Parse a source file and extract symbols, imports, and call references.
+ * Multi-language Tree-sitter AST parser producing immutable CAS facts (`CasFileFacts`).
  *
- * @param absolutePath - Full filesystem path (used to read the file)
- * @param relativePath - Project-relative path (currently unused but reserved for future use)
- * @returns ParseResult with extracted data, or empty result for unsupported files
+ * Extracts:
+ * - Symbols (classes, structs, interfaces, enums, functions, methods, types, consts)
+ *   with exact line spans, signatures, 1-line docstrings, export flags, and per-symbol `bodyHash`
+ * - Structured import bindings (`{ imported, local }` + module specifier)
+ * - Inheritance / trait / interface clauses (`extends` / `implements`)
+ * - Receiver-aware call sites (`receiver`, `callee`, enclosing callable)
+ * - Deterministic lossless AST outline text
  */
-export declare function parseFile(absolutePath: string, _relativePath: string): Promise<ParseResult>;
+import type { CasFileFacts } from "../engine/types.js";
+/**
+ * Parse raw file bytes into immutable `CasFileFacts`.
+ * Pure function of `(relPath, contentBytes)` — safe to cache forever by `fileHash`.
+ */
+export declare function parseFileContent(relPath: string, contentBytes: Buffer, precomputedHash?: string): CasFileFacts | null;

@@ -1,53 +1,70 @@
 /**
- * PageRank scoring via graphology.
- *
- * Builds an in-memory directed graph from SQLite nodes + edges,
- * computes PageRank centrality, and returns scores keyed by node ID.
- * Higher scores indicate more "important" nodes — ones that many
- * other nodes point to (via imports, calls, contains, etc.).
+ * Directed PageRank centrality scoring over the live MVCC graph.
+ * Computes hub importance for both files (via imports/co_changes) and symbols (via calls/extends).
  */
 
-import GraphModule from "graphology";
-import pagerankModule from "graphology-metrics/centrality/pagerank.js";
-import type { StorageBackend } from "../graph/storage.js";
+import { createRequire } from "node:module";
+import type { CodeMeshStore } from "../engine/mvcc.js";
 
-// Handle CJS/ESM interop — these modules may expose .default at runtime
-const Graph = (GraphModule as any).default ?? GraphModule;
-const pagerank = (pagerankModule as any).default ?? pagerankModule;
+const require = createRequire(import.meta.url);
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const GraphModule = require("graphology");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const pagerankModule = require("graphology-metrics/centrality/pagerank");
 
-export async function computePageRank(
-  storage: StorageBackend,
-): Promise<Map<string, number>> {
-  // 1. Query all file and symbol nodes from storage
-  const fileNodes = await storage.queryNodes({ type: "file" });
-  const symbolNodes = await storage.queryNodes({ type: "symbol" });
-  const allNodes = [...fileNodes, ...symbolNodes];
+interface MinimalGraph {
+  order: number;
+  mergeNode(node: string): void;
+  hasNode(node: string): boolean;
+  mergeDirectedEdge(source: string, target: string): void;
+}
 
-  const graph = new Graph();
+const DirectedGraphCtor = (GraphModule.DirectedGraph ?? GraphModule.default ?? GraphModule) as new (opts?: {
+  multi?: boolean;
+  allowSelfLoops?: boolean;
+}) => MinimalGraph;
 
-  // 2. Add nodes
-  for (const node of allNodes) {
-    graph.addNode(node.id);
+const runPagerank = (pagerankModule.default ?? pagerankModule) as (
+  graph: MinimalGraph,
+  opts: { alpha: number; maxIterations: number; tolerance: number },
+) => Record<string, number>;
+
+export function computeLivePageRanks(store: CodeMeshStore): {
+  fileRanks: Map<string, number>;
+  symbolRanks: Map<string, number>;
+} {
+  const files = store.getFiles();
+  const symbols = store.getSymbols();
+  const edges = store.getEdges();
+
+  const graph = new DirectedGraphCtor({ multi: false, allowSelfLoops: false });
+
+  for (const f of files) {
+    graph.mergeNode(`file:${f.path}`);
+  }
+  for (const s of symbols) {
+    graph.mergeNode(s.id);
+  }
+  for (const e of edges) {
+    if (e.fromId === e.toId) continue;
+    if (!graph.hasNode(e.fromId) || !graph.hasNode(e.toId)) continue;
+    graph.mergeDirectedEdge(e.fromId, e.toId);
   }
 
-  // 3. Add edges (calls, imports, contains, co_changes, etc.)
-  for (const node of allNodes) {
-    const edges = await storage.getEdges(node.id, "out");
-    for (const edge of edges) {
-      if (graph.hasNode(edge.toId) && !graph.hasEdge(edge.fromId, edge.toId)) {
-        graph.addEdge(edge.fromId, edge.toId);
-      }
+  const fileRanks = new Map<string, number>();
+  const symbolRanks = new Map<string, number>();
+
+  if (graph.order === 0) return { fileRanks, symbolRanks };
+
+  const scores = runPagerank(graph, { alpha: 0.85, maxIterations: 50, tolerance: 1e-6 });
+  for (const [nodeId, score] of Object.entries(scores)) {
+    const rounded = Math.round(score * 1e6) / 1e6;
+    if (nodeId.startsWith("file:")) {
+      fileRanks.set(nodeId.slice(5), rounded);
+    } else if (nodeId.startsWith("symbol:")) {
+      symbolRanks.set(nodeId, rounded);
     }
   }
 
-  // 4. Compute PageRank
-  const ranks = pagerank(graph, { getEdgeWeight: null });
-
-  // 5. Return as Map
-  const result = new Map<string, number>();
-  graph.forEachNode((nodeId: string) => {
-    result.set(nodeId, ranks[nodeId] || 0);
-  });
-
-  return result;
+  return { fileRanks, symbolRanks };
 }

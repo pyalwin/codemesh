@@ -1,0 +1,547 @@
+/**
+ * MVCC SyncEngine — Fast `mtime+size` change detection + CAS deduplication +
+ * atomic incremental MVCC commits (`BEGIN IMMEDIATE`).
+ *
+ * Key properties:
+ * - Unchanged files skip disk reads & SHA-256 via `(mtimeMs, size)` fast-path.
+ * - Previously seen file contents (branch switches, rollbacks, worktrees) hit CAS
+ *   with 0ms Tree-sitter re-parsing.
+ * - Editing 1 file creates a single atomic MVCC delta transaction (~5-15ms),
+ *   re-linking both the edited file and any files whose outgoing edges pointed into it.
+ */
+
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { extname, join, relative } from "node:path";
+import ignore, { type Ignore } from "ignore";
+import type { CodeMeshStore } from "./mvcc.js";
+import type { CasFileFacts, TxKind, TxSymbol } from "./types.js";
+import { getSupportedExtensions } from "../indexer/languages.js";
+import { parseFileContent } from "../indexer/parser.js";
+import {
+  languageFamilyForPath,
+  materializeFileSymbols,
+  resolveEdgesForFiles,
+  type FileResolutionUnit,
+  type SymbolLookup,
+  type SymbolStub,
+} from "../indexer/call-binder.js";
+import { analyzeGitHistory, getGitHead } from "../indexer/git-intel.js";
+import { computeLivePageRanks } from "../indexer/pagerank.js";
+
+class LazySqliteSymbolLookup implements SymbolLookup {
+  private readonly store: CodeMeshStore;
+  private readonly byPathCache = new Map<string, SymbolStub[]>();
+  private readonly byNameCache = new Map<string, SymbolStub | null>();
+  private readonly byMethodCache = new Map<string, SymbolStub | null>();
+  private readonly byClassCache = new Map<string, SymbolStub | null>();
+
+  private readonly stmtPath;
+  private readonly stmtName;
+  private readonly stmtMethod;
+  private readonly stmtClass;
+
+  constructor(store: CodeMeshStore) {
+    this.store = store;
+    this.stmtPath = store.db.prepare(
+      "SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE path = ? AND xmax IS NULL",
+    );
+    this.stmtName = store.db.prepare(
+      "SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE name = ? AND xmax IS NULL LIMIT 8",
+    );
+    this.stmtMethod = store.db.prepare(
+      "SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE leaf_name = ? AND kind = 'method' AND xmax IS NULL LIMIT 8",
+    );
+    this.stmtClass = store.db.prepare(
+      "SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE leaf_name = ? AND kind IN ('class', 'interface', 'struct') AND xmax IS NULL LIMIT 8",
+    );
+  }
+
+  private mapRow(r: { id: string; path: string; name: string; leaf_name: string; kind: string }): SymbolStub {
+    return { id: r.id, path: r.path, name: r.name, leafName: r.leaf_name, kind: r.kind as SymbolStub["kind"] };
+  }
+
+  getByPath(path: string): SymbolStub[] {
+    let hit = this.byPathCache.get(path);
+    if (!hit) {
+      const rows = this.stmtPath.all(path) as Array<{ id: string; path: string; name: string; leaf_name: string; kind: string }>;
+      hit = rows.map((r) => this.mapRow(r));
+      this.byPathCache.set(path, hit);
+    }
+    return hit;
+  }
+
+  private pickUnique(
+    rows: Array<{ id: string; path: string; name: string; leaf_name: string; kind: string }>,
+    langFam: string,
+  ): SymbolStub | null {
+    let match: SymbolStub | null = null;
+    for (const r of rows) {
+      if (languageFamilyForPath(r.path) !== langFam) continue;
+      if (match) return null; // ambiguous within language family
+      match = this.mapRow(r);
+    }
+    return match;
+  }
+
+  findUniqueByName(langFam: string, name: string): SymbolStub | null {
+    const k = `${langFam}:${name}`;
+    if (this.byNameCache.has(k)) return this.byNameCache.get(k)!;
+    const rows = this.stmtName.all(name) as Array<{ id: string; path: string; name: string; leaf_name: string; kind: string }>;
+    const hit = this.pickUnique(rows, langFam);
+    this.byNameCache.set(k, hit);
+    return hit;
+  }
+
+  findUniqueMethodByLeaf(langFam: string, leaf: string): SymbolStub | null {
+    const k = `${langFam}:${leaf}`;
+    if (this.byMethodCache.has(k)) return this.byMethodCache.get(k)!;
+    const rows = this.stmtMethod.all(leaf) as Array<{ id: string; path: string; name: string; leaf_name: string; kind: string }>;
+    const hit = this.pickUnique(rows, langFam);
+    this.byMethodCache.set(k, hit);
+    return hit;
+  }
+
+  findUniqueClassByName(langFam: string, leaf: string): SymbolStub | null {
+    const k = `${langFam}:${leaf}`;
+    if (this.byClassCache.has(k)) return this.byClassCache.get(k)!;
+    const rows = this.stmtClass.all(leaf) as Array<{ id: string; path: string; name: string; leaf_name: string; kind: string }>;
+    const hit = this.pickUnique(rows, langFam);
+    this.byClassCache.set(k, hit);
+    return hit;
+  }
+}
+
+const ALWAYS_IGNORED = [
+  "node_modules",
+  ".git",
+  ".codemesh",
+  "dist",
+  "build",
+  "__pycache__",
+  ".venv",
+  "venv",
+  "target",
+  ".next",
+  ".cache",
+  ".pytest_cache",
+];
+
+export interface SyncOptions {
+  /** Force re-evaluation of all files even when mtime/size match. */
+  force?: boolean;
+  /** Run git churn + co-change analysis (default: true on initial index). */
+  includeGit?: boolean;
+  /** Recompute PageRank centrality (default: true on initial index or >=5 changed files). */
+  includePageRank?: boolean;
+  /** Transaction kind recorded in `transactions`. */
+  kind?: TxKind;
+}
+
+export interface SyncResult {
+  txId: number;
+  changed: boolean;
+  filesScanned: number;
+  filesAdded: number;
+  filesModified: number;
+  filesDeleted: number;
+  symbolsIndexed: number;
+  edgesCreated: number;
+  casHits: number;
+  casMisses: number;
+  durationMs: number;
+}
+
+interface DiskEntry {
+  relPath: string;
+  absPath: string;
+  mtimeMs: number;
+  size: number;
+}
+
+function sha256(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+export class SyncEngine {
+  private readonly store: CodeMeshStore;
+  private readonly projectRoot: string;
+  private readonly supportedExts: Set<string>;
+
+  constructor(store: CodeMeshStore, projectRoot: string) {
+    this.store = store;
+    this.projectRoot = projectRoot;
+    this.supportedExts = new Set(getSupportedExtensions());
+  }
+
+  /**
+   * Synchronize the MVCC store with the current workspace on disk.
+   * No-op (0 new transactions) when no files changed.
+   */
+  sync(options: SyncOptions = {}): SyncResult {
+    const startMs = Date.now();
+    const headBefore = this.store.getHeadTx();
+    const isInitial = headBefore === 0;
+
+    // Step 1: Fast workspace walk (stat-only, zero file reads for untouched files)
+    const ig = this.loadIgnoreRules();
+    const diskMap = new Map<string, DiskEntry>();
+    this.walkDirectory(this.projectRoot, ig, diskMap);
+
+    // Step 2: Compare against live HEAD `tx_files`
+    const liveFiles = this.store.getFiles();
+    const liveByPath = new Map(liveFiles.map((f) => [f.path, f]));
+
+    const addedEntries: DiskEntry[] = [];
+    const candidateModified: DiskEntry[] = [];
+    const deletedPaths: string[] = [];
+
+    for (const [relPath, entry] of diskMap) {
+      const prev = liveByPath.get(relPath);
+      if (!prev) {
+        addedEntries.push(entry);
+      } else if (options.force || prev.mtimeMs !== entry.mtimeMs || prev.size !== entry.size) {
+        candidateModified.push(entry);
+      }
+    }
+    for (const prev of liveFiles) {
+      if (!diskMap.has(prev.path)) {
+        deletedPaths.push(prev.path);
+      }
+    }
+
+    // Step 3: Hash & parse (checking CAS before invoking Tree-sitter!)
+    let casHits = 0;
+    let casMisses = 0;
+    const toCommit: Array<{ entry: DiskEntry; facts: CasFileFacts; isNew: boolean }> = [];
+    const statOnlyUpdates: Array<{ path: string; mtimeMs: number; size: number }> = [];
+
+    const processCandidate = (entry: DiskEntry, isNew: boolean): void => {
+      let bytes: Buffer;
+      try {
+        bytes = readFileSync(entry.absPath);
+      } catch {
+        return;
+      }
+      const fileHash = sha256(bytes);
+      const prev = liveByPath.get(entry.relPath);
+      if (!isNew && !options.force && prev && prev.fileHash === fileHash) {
+        // Content identical (e.g. `touch` or revert to identical bytes) -> refresh stat only
+        statOnlyUpdates.push({ path: entry.relPath, mtimeMs: entry.mtimeMs, size: entry.size });
+        return;
+      }
+
+      let facts = this.store.getCasFile(fileHash);
+      if (facts) {
+        casHits++;
+      } else {
+        facts = parseFileContent(entry.relPath, bytes, fileHash);
+        if (!facts) return;
+        casMisses++;
+      }
+      toCommit.push({ entry, facts, isNew });
+    };
+
+    for (const e of addedEntries) processCandidate(e, true);
+    for (const e of candidateModified) processCandidate(e, false);
+
+    // Update stat-only metadata without creating a noisy MVCC transaction
+    if (statOnlyUpdates.length > 0) {
+      this.store.runAtomic(() => {
+        const upd = this.store.db.prepare("UPDATE tx_files SET mtime_ms = ?, size = ? WHERE path = ? AND xmax IS NULL");
+        for (const u of statOnlyUpdates) upd.run(u.mtimeMs, u.size, u.path);
+      });
+    }
+
+    if (toCommit.length === 0 && deletedPaths.length === 0) {
+      return {
+        txId: headBefore,
+        changed: false,
+        filesScanned: diskMap.size,
+        filesAdded: 0,
+        filesModified: 0,
+        filesDeleted: 0,
+        symbolsIndexed: 0,
+        edgesCreated: 0,
+        casHits,
+        casMisses,
+        durationMs: Date.now() - startMs,
+      };
+    }
+
+    const filesAdded = toCommit.filter((c) => c.isNew).length;
+    const filesModified = toCommit.length - filesAdded;
+    const txKind: TxKind = options.kind ?? (isInitial ? "full_index" : "incremental");
+    const summary = `+${filesAdded} ~${filesModified} -${deletedPaths.length} files`;
+    const gitHead = getGitHead(this.projectRoot);
+
+    let symbolsIndexed = 0;
+    let edgesCreated = 0;
+
+    // Step 4: Atomic MVCC commit (`BEGIN IMMEDIATE`)
+    const txId = this.store.runAtomic(() => {
+      const newTx = this.store.createTransaction(txKind, summary, gitHead);
+
+      // Persist newly parsed CAS facts first (FK target for tx_files)
+      for (const item of toCommit) {
+        this.store.putCasFile(item.facts);
+      }
+
+      // Materialize candidate symbols up front so we can distinguish body-only edits
+      // (identical symbol ID set -> all incoming edges remain valid!) from structural
+      // symbol additions/removals/renames (which require re-linking incoming dependents).
+      const prepared = toCommit.map((item) => ({
+        ...item,
+        symbols: materializeFileSymbols(item.entry.relPath, item.facts),
+      }));
+
+      const structuralPaths: string[] = [...deletedPaths];
+      const bodyOnlyPaths: string[] = [];
+
+      if (isInitial) {
+        for (const item of prepared) structuralPaths.push(item.entry.relPath);
+      } else {
+        const stmtOldIds = this.store.db.prepare("SELECT id FROM tx_symbols WHERE path = ? AND xmax IS NULL");
+        for (const item of prepared) {
+          if (item.isNew) {
+            structuralPaths.push(item.entry.relPath);
+            continue;
+          }
+          const oldIds = (stmtOldIds.all(item.entry.relPath) as Array<{ id: string }>).map((r) => r.id);
+          const newIds = item.symbols.map((s) => s.id);
+          const sameSet =
+            oldIds.length === newIds.length &&
+            (() => {
+              const oldSet = new Set(oldIds);
+              return newIds.every((id) => oldSet.has(id));
+            })();
+          if (sameSet) bodyOnlyPaths.push(item.entry.relPath);
+          else structuralPaths.push(item.entry.relPath);
+        }
+      }
+
+      const changedAndDeletedSet = new Set([...structuralPaths, ...bodyOnlyPaths]);
+
+      // Only files pointing INTO structurally changed or deleted files need edge re-linking
+      const affectedDependentPaths = new Set<string>();
+      if (!isInitial && structuralPaths.length > 0) {
+        for (const p of structuralPaths) {
+          for (const edge of this.store.getEdges({ toPath: p })) {
+            if (!changedAndDeletedSet.has(edge.fromPath) && diskMap.has(edge.fromPath)) {
+              affectedDependentPaths.add(edge.fromPath);
+            }
+          }
+        }
+      }
+
+      // Close old MVCC versions (`xmax = newTx`)
+      this.store.closeFileVersions(structuralPaths, newTx, false);
+      this.store.closeFileVersions(bodyOnlyPaths, newTx, true);
+
+      // Also close outgoing edges of affected dependent files so we can re-link them cleanly
+      if (affectedDependentPaths.size > 0) {
+        const depArr = [...affectedDependentPaths];
+        const ph = depArr.map(() => "?").join(",");
+        this.store.db
+          .prepare(`UPDATE tx_edges SET xmax = ? WHERE from_path IN (${ph}) AND type != 'co_changes' AND xmax IS NULL`)
+          .run(newTx, ...depArr);
+      }
+
+      // Insert new `tx_files` and `tx_symbols` versions (`xmin = newTx, xmax = NULL`)
+      const newUnits: FileResolutionUnit[] = [];
+      for (const { entry, facts, symbols: syms } of prepared) {
+        const prev = liveByPath.get(entry.relPath);
+        this.store.insertFileVersion(
+          {
+            path: entry.relPath,
+            fileHash: facts.fileHash,
+            language: facts.language,
+            mtimeMs: entry.mtimeMs,
+            size: entry.size,
+            lineCount: facts.lineCount,
+            pagerank: prev?.pagerank ?? 0,
+            churnCount: prev?.churnCount ?? 0,
+            lastChanged: prev?.lastChanged ?? null,
+          },
+          newTx,
+        );
+        this.store.insertSymbolVersions(syms, newTx);
+        symbolsIndexed += syms.length;
+        newUnits.push({ path: entry.relPath, facts, symbols: syms });
+      }
+
+      // Build resolution units for both newly changed files and affected dependent files
+      const unitsToResolve: FileResolutionUnit[] = [...newUnits];
+      for (const depPath of affectedDependentPaths) {
+        const depFile = this.store.getFile(depPath);
+        if (!depFile) continue;
+        const depFacts = this.store.getCasFile(depFile.fileHash);
+        if (!depFacts) continue;
+        const depSyms = this.store.getSymbols({ path: depPath });
+        unitsToResolve.push({ path: depPath, facts: depFacts, symbols: depSyms });
+      }
+
+      const allLivePaths = (
+        this.store.db.prepare("SELECT path FROM tx_files WHERE xmax IS NULL").all() as Array<{ path: string }>
+      ).map((r) => r.path);
+
+      // Full/large re-index -> bulk in-memory symbol map; incremental delta -> O(changed) lazy SQLite lookup!
+      let lookup: SymbolLookup | Map<string, SymbolStub[]>;
+      if (isInitial || unitsToResolve.length * 4 >= allLivePaths.length) {
+        const allSymbolsByPath = new Map<string, SymbolStub[]>();
+        for (const s of this.store.getSymbols()) {
+          const list = allSymbolsByPath.get(s.path) ?? [];
+          list.push(s);
+          allSymbolsByPath.set(s.path, list);
+        }
+        lookup = allSymbolsByPath;
+      } else {
+        lookup = new LazySqliteSymbolLookup(this.store);
+      }
+
+      const resolvedEdges = resolveEdgesForFiles(this.projectRoot, unitsToResolve, allLivePaths, lookup);
+      this.store.insertEdgeVersions(resolvedEdges, newTx);
+      edgesCreated = resolvedEdges.length;
+
+      return newTx;
+    });
+
+    // Step 5: Optional Git intelligence (default on initial full index)
+    if (options.includeGit ?? isInitial) {
+      const intel = analyzeGitHistory(this.projectRoot);
+      const liveSet = new Set(this.store.getFiles().map((f) => f.path));
+      this.store.runAtomic(() => {
+        this.store.updateFileChurn(intel.churn);
+        const coEdges = intel.coChanges
+          .filter((c) => liveSet.has(c.fromPath) && liveSet.has(c.toPath))
+          .map((c) => ({
+            id: `co_changes:file:${c.fromPath}<->file:${c.toPath}`,
+            type: "co_changes" as const,
+            fromId: `file:${c.fromPath}`,
+            toId: `file:${c.toPath}`,
+            fromPath: c.fromPath,
+            toPath: c.toPath,
+            confidence: "resolved" as const,
+            data: { count: c.count, confidence: c.confidence },
+          }));
+        if (coEdges.length > 0) {
+          this.store.closeEdgesByTypes(["co_changes"], txId);
+          this.store.insertEdgeVersions(coEdges, txId);
+          edgesCreated += coEdges.length;
+        }
+      });
+    }
+
+    // Step 6: Optional PageRank centrality (default on initial index or >=5 changed files)
+    if (options.includePageRank ?? (isInitial || toCommit.length + deletedPaths.length >= 5)) {
+      const { fileRanks, symbolRanks } = computeLivePageRanks(this.store);
+      this.store.runAtomic(() => {
+        this.store.updatePageRanks(fileRanks, symbolRanks);
+      });
+    }
+
+    return {
+      txId,
+      changed: true,
+      filesScanned: diskMap.size,
+      filesAdded,
+      filesModified,
+      filesDeleted: deletedPaths.length,
+      symbolsIndexed,
+      edgesCreated,
+      casHits,
+      casMisses,
+      durationMs: Date.now() - startMs,
+    };
+  }
+
+  /**
+   * Fast targeted check for specific file paths before serving a read/outline/graph query.
+   * Only triggers a full stat scan if the database is empty; otherwise checks only `relPaths`
+   * and commits an atomic MVCC delta if any of them changed on disk (~5ms).
+   */
+  ensureFreshForPaths(relPaths: string[]): number {
+    if (this.store.getHeadTx() === 0) {
+      return this.sync({ kind: "full_index" }).txId;
+    }
+    let dirty = false;
+    for (const rel of relPaths) {
+      const clean = rel.replace(/^(\.\/)+/, "");
+      const abs = join(this.projectRoot, clean);
+      const live = this.store.getFile(clean);
+      if (!existsSync(abs)) {
+        if (live) {
+          dirty = true;
+          break;
+        }
+        continue;
+      }
+      try {
+        const st = statSync(abs);
+        if (!live || live.mtimeMs !== st.mtimeMs || live.size !== st.size) {
+          dirty = true;
+          break;
+        }
+      } catch {
+        dirty = true;
+        break;
+      }
+    }
+    if (!dirty) return this.store.getHeadTx();
+    return this.sync({ kind: "auto_sync", includeGit: false, includePageRank: false }).txId;
+  }
+
+  /** Ensure workspace is synced before global queries (`atlas`, `locate`, `tx diff`). */
+  ensureSynced(): number {
+    if (this.store.getHeadTx() === 0) {
+      return this.sync({ kind: "full_index" }).txId;
+    }
+    return this.sync({ kind: "auto_sync", includeGit: false }).txId;
+  }
+
+  // ─── Directory Walker ─────────────────────────────────────────────
+
+  private loadIgnoreRules(): Ignore {
+    const ig = ignore();
+    for (const pattern of ALWAYS_IGNORED) ig.add(pattern);
+    const gi = join(this.projectRoot, ".gitignore");
+    if (existsSync(gi)) {
+      try {
+        ig.add(readFileSync(gi, "utf-8"));
+      } catch {
+        // ignore unreadable .gitignore
+      }
+    }
+    return ig;
+  }
+
+  private walkDirectory(dir: string, ig: Ignore, out: Map<string, DiskEntry>): void {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      const absPath = join(dir, name);
+      const relPath = relative(this.projectRoot, absPath).replace(/\\/g, "/");
+      if (!relPath || ig.ignores(relPath)) continue;
+
+      let st;
+      try {
+        st = statSync(absPath);
+      } catch {
+        continue;
+      }
+
+      if (st.isDirectory()) {
+        if (ig.ignores(`${relPath}/`)) continue;
+        this.walkDirectory(absPath, ig, out);
+      } else if (st.isFile()) {
+        const ext = extname(absPath).toLowerCase();
+        if (!this.supportedExts.has(ext)) continue;
+        out.set(relPath, { relPath, absPath, mtimeMs: st.mtimeMs, size: st.size });
+      }
+    }
+  }
+}

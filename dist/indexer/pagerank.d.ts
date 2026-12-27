@@ -1,10 +1,9 @@
 /**
- * PageRank scoring via graphology.
- *
- * Builds an in-memory directed graph from SQLite nodes + edges,
- * computes PageRank centrality, and returns scores keyed by node ID.
- * Higher scores indicate more "important" nodes — ones that many
- * other nodes point to (via imports, calls, contains, etc.).
+ * Directed PageRank centrality scoring over the live MVCC graph.
+ * Computes hub importance for both files (via imports/co_changes) and symbols (via calls/extends).
  */
-import type { StorageBackend } from "../graph/storage.js";
-export declare function computePageRank(storage: StorageBackend): Promise<Map<string, number>>;
+import type { CodeMeshStore } from "../engine/mvcc.js";
+export declare function computeLivePageRanks(store: CodeMeshStore): {
+    fileRanks: Map<string, number>;
+    symbolRanks: Map<string, number>;
+};

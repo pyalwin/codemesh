@@ -1,134 +1,101 @@
 /**
- * Git Intelligence — Extracts co-change pairs and hotspots from git history.
- *
- * - Hotspots: files with high change frequency (churn)
- * - Co-change pairs: files that frequently change together in the same commits
+ * Git intelligence extractor — churn hotspots & pairwise co-change coupling.
+ * Uses `execFileSync` with argv (no shell interpolation). Non-fatal if not a git repo.
  */
 
 import { execFileSync } from "node:child_process";
 
 export interface GitIntelResult {
-  hotspots: Array<{
-    path: string;
-    changeCount: number;
-    lastChanged: string;
-  }>;
-  coChangePairs: Array<{
-    fileA: string;
-    fileB: string;
-    coChangeCount: number;
-    confidence: number;
-  }>;
+  gitHead: string | null;
+  churn: Map<string, { changeCount: number; lastChanged: string }>;
+  coChanges: Array<{ fromPath: string; toPath: string; count: number; confidence: number }>;
 }
 
-/**
- * Analyze git history to extract hotspots and co-change pairs.
- *
- * @param projectRoot - The root directory of the git repository
- * @param maxCommits - Maximum number of commits to analyze (default 200)
- */
-export async function analyzeGitHistory(
-  projectRoot: string,
-  maxCommits: number = 200,
-): Promise<GitIntelResult> {
-  let logOutput: string;
+export function getGitHead(projectRoot: string): string | null {
   try {
-    logOutput = execFileSync(
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: projectRoot,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function analyzeGitHistory(projectRoot: string, maxCommits = 200): GitIntelResult {
+  const gitHead = getGitHead(projectRoot);
+  const churn = new Map<string, { changeCount: number; lastChanged: string }>();
+  const coChanges: Array<{ fromPath: string; toPath: string; count: number; confidence: number }> = [];
+
+  let logOut: string;
+  try {
+    logOut = execFileSync(
       "git",
-      [
-        "log",
-        "--name-only",
-        "--pretty=format:---COMMIT---%ai",
-        "-n",
-        String(maxCommits),
-      ],
+      ["log", `-n${maxCommits}`, "--name-only", "--pretty=format:__COMMIT__%aI"],
       {
         cwd: projectRoot,
         encoding: "utf-8",
-        maxBuffer: 10 * 1024 * 1024,
-        timeout: 30_000,
+        maxBuffer: 16 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
       },
     );
   } catch {
-    // Not a git repo or git not available
-    return { hotspots: [], coChangePairs: [] };
+    return { gitHead, churn, coChanges };
   }
 
-  // Parse commits
-  const commits: Array<{ date: string; files: string[] }> = [];
-  const parts = logOutput.split("---COMMIT---");
+  const pairCounts = new Map<string, number>();
+  let currentDate = "";
+  let currentFiles: string[] = [];
 
-  for (const part of parts) {
-    const trimmed = part.trim();
+  const flushCommit = (): void => {
+    if (currentFiles.length === 0) return;
+    const unique = [...new Set(currentFiles)];
+    for (const f of unique) {
+      const prev = churn.get(f);
+      if (!prev) churn.set(f, { changeCount: 1, lastChanged: currentDate });
+      else prev.changeCount += 1;
+    }
+    // Skip giant bulk commits (>20 files) to avoid noisy co-change edges
+    if (unique.length >= 2 && unique.length <= 20) {
+      unique.sort();
+      for (let i = 0; i < unique.length; i++) {
+        for (let j = i + 1; j < unique.length; j++) {
+          const key = `${unique[i]}\0${unique[j]}`;
+          pairCounts.set(key, (pairCounts.get(key) ?? 0) + 1);
+        }
+      }
+    }
+    currentFiles = [];
+  };
+
+  for (const line of logOut.split("\n")) {
+    const trimmed = line.trim();
     if (!trimmed) continue;
-
-    const lines = trimmed.split("\n").map((l) => l.trim()).filter(Boolean);
-    if (lines.length === 0) continue;
-
-    // First line contains the date from %ai format
-    const dateLine = lines[0];
-    const files = lines.slice(1).filter((f) => f.length > 0 && !f.startsWith("---"));
-
-    if (files.length === 0) continue;
-
-    // Extract ISO date from git's %ai format (e.g. "2024-01-15 10:30:00 -0500")
-    const dateMatch = dateLine.match(/(\d{4}-\d{2}-\d{2})/);
-    const date = dateMatch ? dateMatch[1] : new Date().toISOString().slice(0, 10);
-
-    commits.push({ date, files });
+    if (trimmed.startsWith("__COMMIT__")) {
+      flushCommit();
+      currentDate = trimmed.slice("__COMMIT__".length);
+    } else {
+      currentFiles.push(trimmed);
+    }
   }
+  flushCommit();
 
-  // Count per-file change frequency and track last changed date
-  const fileChangeCount = new Map<string, number>();
-  const fileLastChanged = new Map<string, string>();
-
-  for (const commit of commits) {
-    for (const file of commit.files) {
-      fileChangeCount.set(file, (fileChangeCount.get(file) ?? 0) + 1);
-      const existing = fileLastChanged.get(file);
-      if (!existing || commit.date > existing) {
-        fileLastChanged.set(file, commit.date);
-      }
+  for (const [key, count] of pairCounts) {
+    if (count < 3) continue;
+    const [a, b] = key.split("\0");
+    const ca = churn.get(a)?.changeCount ?? count;
+    const cb = churn.get(b)?.changeCount ?? count;
+    const confidence = count / Math.min(ca, cb);
+    if (confidence >= 0.3) {
+      coChanges.push({
+        fromPath: a,
+        toPath: b,
+        count,
+        confidence: Math.round(confidence * 100) / 100,
+      });
     }
   }
 
-  // Build hotspots sorted by changeCount descending
-  const hotspots = Array.from(fileChangeCount.entries())
-    .map(([path, changeCount]) => ({
-      path,
-      changeCount,
-      lastChanged: fileLastChanged.get(path) ?? "",
-    }))
-    .sort((a, b) => b.changeCount - a.changeCount);
-
-  // Count pairwise co-occurrences
-  const pairCount = new Map<string, number>();
-
-  for (const commit of commits) {
-    const files = commit.files;
-    if (files.length < 2) continue;
-
-    // Generate all pairs (sorted to ensure consistent key)
-    for (let i = 0; i < files.length; i++) {
-      for (let j = i + 1; j < files.length; j++) {
-        const [a, b] = files[i] < files[j] ? [files[i], files[j]] : [files[j], files[i]];
-        const key = `${a}\0${b}`;
-        pairCount.set(key, (pairCount.get(key) ?? 0) + 1);
-      }
-    }
-  }
-
-  // Filter and build co-change pairs
-  const coChangePairs = Array.from(pairCount.entries())
-    .map(([key, count]) => {
-      const [fileA, fileB] = key.split("\0");
-      const changesA = fileChangeCount.get(fileA) ?? 1;
-      const changesB = fileChangeCount.get(fileB) ?? 1;
-      const confidence = count / Math.min(changesA, changesB);
-      return { fileA, fileB, coChangeCount: count, confidence };
-    })
-    .filter((p) => p.coChangeCount >= 3 && p.confidence >= 0.3)
-    .sort((a, b) => b.coChangeCount - a.coChangeCount);
-
-  return { hotspots, coChangePairs };
+  return { gitHead, churn, coChanges };
 }

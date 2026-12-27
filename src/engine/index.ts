@@ -1,0 +1,124 @@
+/**
+ * CodeMeshEngine — Embeddable MVCC + CAS Codebase Navigation Memory Engine.
+ *
+ * Clean core facade consumed identically by MCP server, CLI, tests, and any
+ * future coding-agent harness or daemon.
+ */
+
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { CodeMeshStore } from "./mvcc.js";
+import { SyncEngine, type SyncOptions, type SyncResult } from "./sync.js";
+import type { GcResult, ReadLedgerEntry, SessionRecord, TxDiff } from "./types.js";
+import { queryAtlas, type AtlasInput, type AtlasOutput } from "../query/atlas.js";
+import { queryLocate, type LocateInput, type LocateOutput } from "../query/locate.js";
+import { queryOutline, type OutlineInput, type OutlineOutput } from "../query/outline.js";
+import { queryGraph, type GraphInput, type GraphOutput } from "../query/graph.js";
+import { queryTxDiff, queryTxStatus, type TxDiffInput, type TxStatusOutput } from "../query/tx.js";
+import {
+  listMemoryNotes,
+  pinMemoryNote,
+  type ListNotesInput,
+  type ListNotesOutput,
+  type PinNoteInput,
+  type PinNoteOutput,
+} from "../query/memory.js";
+
+export interface EngineOptions {
+  projectRoot: string;
+  /** Override SQLite path (defaults to `<projectRoot>/.codemesh/codemesh.db`, or `:memory:`). */
+  dbPath?: string;
+}
+
+export class CodeMeshEngine {
+  readonly projectRoot: string;
+  readonly dbPath: string;
+  readonly store: CodeMeshStore;
+  readonly syncEngine: SyncEngine;
+
+  constructor(options: EngineOptions) {
+    this.projectRoot = options.projectRoot;
+    this.dbPath = options.dbPath ?? join(options.projectRoot, ".codemesh", "codemesh.db");
+    if (this.dbPath !== ":memory:") {
+      mkdirSync(dirname(this.dbPath), { recursive: true });
+    }
+    this.store = new CodeMeshStore(this.dbPath);
+    this.syncEngine = new SyncEngine(this.store, this.projectRoot);
+  }
+
+  close(): void {
+    this.store.close();
+  }
+
+  // ─── Write / Lifecycle ────────────────────────────────────────────
+
+  sync(options?: SyncOptions): SyncResult {
+    return this.syncEngine.sync(options);
+  }
+
+  gc(keepLastTx = 100): GcResult {
+    return this.store.gc(keepLastTx);
+  }
+
+  // ─── 6 Orthogonal Navigation Memory Primitives ────────────────────
+
+  atlas(input?: AtlasInput): AtlasOutput {
+    return queryAtlas(this.store, this.syncEngine, input);
+  }
+
+  locate(input: LocateInput): LocateOutput {
+    return queryLocate(this.store, this.syncEngine, this.projectRoot, input);
+  }
+
+  outline(input: OutlineInput): OutlineOutput {
+    return queryOutline(this.store, this.syncEngine, input);
+  }
+
+  graph(input: GraphInput): GraphOutput {
+    return queryGraph(this.store, this.syncEngine, input);
+  }
+
+  txStatus(sessionId?: string): TxStatusOutput {
+    return queryTxStatus(this.store, this.syncEngine, sessionId);
+  }
+
+  txDiff(input: TxDiffInput): TxDiff {
+    return queryTxDiff(this.store, this.syncEngine, input);
+  }
+
+  pin(input: PinNoteInput): PinNoteOutput {
+    return pinMemoryNote(this.store, this.syncEngine, input);
+  }
+
+  notes(input?: ListNotesInput): ListNotesOutput {
+    return listMemoryNotes(this.store, this.syncEngine, input);
+  }
+
+  // ─── Harness Seam: Sessions & Read Ledger ─────────────────────────
+
+  touchSession(sessionId: string, lastSeenTx?: number, contextEpoch?: string): SessionRecord {
+    const tx = lastSeenTx ?? this.store.getHeadTx();
+    return this.store.touchSession(sessionId, tx, contextEpoch);
+  }
+
+  closeSession(sessionId: string): void {
+    this.store.closeSession(sessionId);
+  }
+
+  recordRead(entry: Omit<ReadLedgerEntry, "readAt">): void {
+    this.store.recordRead(entry);
+  }
+
+  getReadLedger(sessionId: string): ReadLedgerEntry[] {
+    return this.store.getReadLedger(sessionId);
+  }
+}
+
+export * from "./types.js";
+export type { SyncOptions, SyncResult } from "./sync.js";
+export type { AtlasInput, AtlasOutput } from "../query/atlas.js";
+export type { LocateInput, LocateOutput } from "../query/locate.js";
+export type { OutlineInput, OutlineOutput } from "../query/outline.js";
+export type { GraphInput, GraphOutput } from "../query/graph.js";
+export type { TxDiffInput, TxStatusOutput } from "../query/tx.js";
+export type { ListNotesInput, ListNotesOutput, PinNoteInput, PinNoteOutput } from "../query/memory.js";

@@ -1,0 +1,82 @@
+/**
+ * CodeMeshEngine — Embeddable MVCC + CAS Codebase Navigation Memory Engine.
+ *
+ * Clean core facade consumed identically by MCP server, CLI, tests, and any
+ * future coding-agent harness or daemon.
+ */
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { CodeMeshStore } from "./mvcc.js";
+import { SyncEngine } from "./sync.js";
+import { queryAtlas } from "../query/atlas.js";
+import { queryLocate } from "../query/locate.js";
+import { queryOutline } from "../query/outline.js";
+import { queryGraph } from "../query/graph.js";
+import { queryTxDiff, queryTxStatus } from "../query/tx.js";
+import { listMemoryNotes, pinMemoryNote, } from "../query/memory.js";
+export class CodeMeshEngine {
+    projectRoot;
+    dbPath;
+    store;
+    syncEngine;
+    constructor(options) {
+        this.projectRoot = options.projectRoot;
+        this.dbPath = options.dbPath ?? join(options.projectRoot, ".codemesh", "codemesh.db");
+        if (this.dbPath !== ":memory:") {
+            mkdirSync(dirname(this.dbPath), { recursive: true });
+        }
+        this.store = new CodeMeshStore(this.dbPath);
+        this.syncEngine = new SyncEngine(this.store, this.projectRoot);
+    }
+    close() {
+        this.store.close();
+    }
+    // ─── Write / Lifecycle ────────────────────────────────────────────
+    sync(options) {
+        return this.syncEngine.sync(options);
+    }
+    gc(keepLastTx = 100) {
+        return this.store.gc(keepLastTx);
+    }
+    // ─── 6 Orthogonal Navigation Memory Primitives ────────────────────
+    atlas(input) {
+        return queryAtlas(this.store, this.syncEngine, input);
+    }
+    locate(input) {
+        return queryLocate(this.store, this.syncEngine, this.projectRoot, input);
+    }
+    outline(input) {
+        return queryOutline(this.store, this.syncEngine, input);
+    }
+    graph(input) {
+        return queryGraph(this.store, this.syncEngine, input);
+    }
+    txStatus(sessionId) {
+        return queryTxStatus(this.store, this.syncEngine, sessionId);
+    }
+    txDiff(input) {
+        return queryTxDiff(this.store, this.syncEngine, input);
+    }
+    pin(input) {
+        return pinMemoryNote(this.store, this.syncEngine, input);
+    }
+    notes(input) {
+        return listMemoryNotes(this.store, this.syncEngine, input);
+    }
+    // ─── Harness Seam: Sessions & Read Ledger ─────────────────────────
+    touchSession(sessionId, lastSeenTx, contextEpoch) {
+        const tx = lastSeenTx ?? this.store.getHeadTx();
+        return this.store.touchSession(sessionId, tx, contextEpoch);
+    }
+    closeSession(sessionId) {
+        this.store.closeSession(sessionId);
+    }
+    recordRead(entry) {
+        this.store.recordRead(entry);
+    }
+    getReadLedger(sessionId) {
+        return this.store.getReadLedger(sessionId);
+    }
+}
+export * from "./types.js";
+//# sourceMappingURL=index.js.map
