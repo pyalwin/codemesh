@@ -10,8 +10,16 @@
  * - Deterministic lossless AST outline text
  */
 import type { CasFileFacts } from "../engine/types.js";
+/** Bump whenever parser extraction semantics change so CAS invalidates cleanly. */
+export declare const PARSER_VERSION = "v2.1";
+/**
+ * Deterministic CAS cache key incorporating parser version, grammar language,
+ * and raw file bytes. Prevents cross-language collisions (e.g. renaming
+ * `same.ts` -> `same.py` with identical bytes).
+ */
+export declare function computeCasKey(language: string, contentBytes: Buffer): string;
 /**
  * Parse raw file bytes into immutable `CasFileFacts`.
- * Pure function of `(relPath, contentBytes)` — safe to cache forever by `fileHash`.
+ * Pure function of `(parserVersion, language, contentBytes)` — safe to cache forever by `fileHash`.
  */
 export declare function parseFileContent(relPath: string, contentBytes: Buffer, precomputedHash?: string): CasFileFacts | null;

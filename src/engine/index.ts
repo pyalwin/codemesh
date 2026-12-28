@@ -83,7 +83,7 @@ export class CodeMeshEngine {
   }
 
   txDiff(input: TxDiffInput): TxDiff {
-    return queryTxDiff(this.store, this.syncEngine, input);
+    return queryTxDiff(this.store, this.syncEngine, this.projectRoot, input);
   }
 
   pin(input: PinNoteInput): PinNoteOutput {

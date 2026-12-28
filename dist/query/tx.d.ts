@@ -20,5 +20,7 @@ export interface TxDiffInput {
     toTx?: number;
     path?: string;
     sessionId?: string;
+    /** Inline bounded source lines for up to 5 small modified/added symbols (default: true). */
+    includeBody?: boolean;
 }
-export declare function queryTxDiff(store: CodeMeshStore, sync: SyncEngine, input: TxDiffInput): TxDiff;
+export declare function queryTxDiff(store: CodeMeshStore, sync: SyncEngine, projectRoot: string, input: TxDiffInput): TxDiff;

@@ -35,6 +35,10 @@ export interface GraphOutput {
     txId: number;
     status: "ok" | "not_found" | "ambiguous";
     target: string;
+    /** Set when requested depth exceeded max (3) and was clamped gracefully instead of erroring. */
+    clampedDepthFrom?: number;
+    /** Count of same-file overload/declaration stubs skipped when auto-selecting concrete implementation. */
+    overloadsSkipped?: number;
     root?: {
         id: string;
         path: string;

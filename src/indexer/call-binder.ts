@@ -138,6 +138,13 @@ export class InMemorySymbolLookup implements SymbolLookup {
   }
 }
 
+export interface UnresolvedImportRecord {
+  fromPath: string;
+  specifier: string;
+  isRelative: boolean;
+  language: string;
+}
+
 /**
  * Resolve `imports`, `extends`, and `calls` edges for `targetFiles` against the
  * workspace symbol lookup (either in-memory for full index or lazy SQLite for incremental sync).
@@ -147,12 +154,27 @@ export function resolveEdgesForFiles(
   targetFiles: FileResolutionUnit[],
   allFilePaths: Iterable<string>,
   lookupInput: SymbolLookup | Map<string, SymbolStub[]>,
+  unresolvedOut?: UnresolvedImportRecord[],
 ): Array<Omit<TxEdge, "xmin" | "xmax">> {
   const lookup: SymbolLookup =
     lookupInput instanceof Map ? new InMemorySymbolLookup(lookupInput) : lookupInput;
-  const resolver = new ImportResolver(projectRoot, allFilePaths);
+  const allPathsArr = [...allFilePaths];
+  const allPathsSet = new Set(allPathsArr);
+  const resolver = new ImportResolver(projectRoot, allPathsArr);
   const edges: Array<Omit<TxEdge, "xmin" | "xmax">> = [];
   const seenEdgeIds = new Set<string>();
+
+  // Group `.go` files by directory so receiver calls on a Go struct defined across
+  // multiple files in the same package resolve with `resolved` confidence.
+  const goFilesByDir = new Map<string, string[]>();
+  for (const p of allPathsArr) {
+    if (!p.endsWith(".go")) continue;
+    const slash = p.lastIndexOf("/");
+    const dir = slash === -1 ? "." : p.slice(0, slash);
+    const list = goFilesByDir.get(dir) ?? [];
+    list.push(p);
+    goFilesByDir.set(dir, list);
+  }
 
   const pushEdge = (e: Omit<TxEdge, "xmin" | "xmax">): void => {
     if (seenEdgeIds.has(e.id)) return;
@@ -174,7 +196,18 @@ export function resolveEdgesForFiles(
 
     for (const imp of unit.facts.imports) {
       const resolvedPath = resolver.resolve(imp, unit.path, unit.facts.language);
-      if (!resolvedPath || resolvedPath === unit.path) continue;
+      if (!resolvedPath) {
+        if (unresolvedOut) {
+          unresolvedOut.push({
+            fromPath: unit.path,
+            specifier: imp.specifier,
+            isRelative: imp.isRelative,
+            language: unit.facts.language,
+          });
+        }
+        continue;
+      }
+      if (resolvedPath === unit.path) continue;
       impFiles.add(resolvedPath);
 
       pushEdge({
@@ -188,10 +221,40 @@ export function resolveEdgesForFiles(
         data: { specifier: imp.specifier },
       });
 
+      const pyPkgDir =
+        unit.facts.language === "python" && resolvedPath.endsWith("/__init__.py")
+          ? resolvedPath.slice(0, -"/__init__.py".length)
+          : unit.facts.language === "python" && resolvedPath === "__init__.py"
+            ? ""
+            : null;
+
       for (const b of imp.bindings) {
-        if (b.local && b.local !== "*") {
-          bindings.set(b.local, { targetPath: resolvedPath, imported: b.imported });
+        if (!b.local || b.local === "*") continue;
+        // Python `from ._internal import _fields` imports sibling submodule `_internal/_fields.py`
+        if (pyPkgDir !== null && b.imported && b.imported !== "*") {
+          const base = pyPkgDir ? `${pyPkgDir}/${b.imported}` : b.imported;
+          const submodPath = allPathsSet.has(`${base}.py`)
+            ? `${base}.py`
+            : allPathsSet.has(`${base}/__init__.py`)
+              ? `${base}/__init__.py`
+              : null;
+          if (submodPath && submodPath !== unit.path) {
+            impFiles.add(submodPath);
+            bindings.set(b.local, { targetPath: submodPath, imported: "*" });
+            pushEdge({
+              id: `imports:file:${unit.path}->file:${submodPath}`,
+              type: "imports",
+              fromId: `file:${unit.path}`,
+              toId: `file:${submodPath}`,
+              fromPath: unit.path,
+              toPath: submodPath,
+              confidence: "resolved",
+              data: { specifier: `${imp.specifier}.${b.imported}` },
+            });
+            continue;
+          }
         }
+        bindings.set(b.local, { targetPath: resolvedPath, imported: b.imported });
       }
     }
 
@@ -283,7 +346,7 @@ export function resolveEdgesForFiles(
       let target: SymbolStub | undefined;
       let confidence: EdgeConfidence = "resolved";
 
-      // Strategy 1: self/this/cls receiver -> enclosing class + 1-hop extends chain
+      // Strategy 1: self/this/cls (and Go method receiver) -> enclosing class/struct + same-package Go + 1-hop extends chain
       if ((call.receiver === "self" || call.receiver === "this" || call.receiver === "cls") && callerSym) {
         const classParts = callerSym.name.split(".");
         if (classParts.length >= 2) {
@@ -292,15 +355,30 @@ export function resolveEdgesForFiles(
           if (ownMethod) {
             target = ownMethod;
           } else {
+            // Same-package Go methods may live in sibling .go files in the same directory
+            if (unitFam === "go") {
+              const slash = unit.path.lastIndexOf("/");
+              const dir = slash === -1 ? "." : unit.path.slice(0, slash);
+              for (const sib of goFilesByDir.get(dir) ?? []) {
+                if (sib === unit.path) continue;
+                const sibHit = lookup.getByPath(sib).find((s) => s.name === `${enclosingClass}.${call.callee}`);
+                if (sibHit) {
+                  target = sibHit;
+                  break;
+                }
+              }
+            }
             // Walk base classes from `extends`
-            const clsSym = localByName.get(enclosingClass);
-            const bases = clsSym ? extendsMap.get(clsSym.id) ?? [] : [];
-            for (const b of bases) {
-              const baseFileSyms = lookup.getByPath(b.basePath);
-              const inherited = baseFileSyms.find((s) => s.name === `${b.baseName}.${call.callee}`);
-              if (inherited) {
-                target = inherited;
-                break;
+            if (!target) {
+              const clsSym = localByName.get(enclosingClass);
+              const bases = clsSym ? extendsMap.get(clsSym.id) ?? [] : [];
+              for (const b of bases) {
+                const baseFileSyms = lookup.getByPath(b.basePath);
+                const inherited = baseFileSyms.find((s) => s.name === `${b.baseName}.${call.callee}`);
+                if (inherited) {
+                  target = inherited;
+                  break;
+                }
               }
             }
           }

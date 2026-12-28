@@ -55,7 +55,7 @@ export class CodeMeshEngine {
         return queryTxStatus(this.store, this.syncEngine, sessionId);
     }
     txDiff(input) {
-        return queryTxDiff(this.store, this.syncEngine, input);
+        return queryTxDiff(this.store, this.syncEngine, this.projectRoot, input);
     }
     pin(input) {
         return pinMemoryNote(this.store, this.syncEngine, input);

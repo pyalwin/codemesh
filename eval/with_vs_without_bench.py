@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """
-Apples-to-Apples "Without Codemesh vs With Codemesh" Workflow Benchmark
+Deterministic Payload Micro-Benchmark: Naive File-Read vs Codemesh Surgical Slices
 across 4 real open-source repositories (Pydantic, Hono, Gin, Ripgrep).
 
-Measures BOTH:
-  - Total observed bytes delivered to the agent
-  - Tool call count (turns T)
-  - Cumulative context-window bytes re-processed across turns:
-        sum_{t=1..T} (S + sum_{k=1..t-1} O_k)
-    honestly charging Codemesh an extra +1,600 bytes of MCP schema overhead
-    on EVERY turn (S_native = 3,200 B, S_codemesh = 4,800 B).
+NOTE: This is a deterministic micro-benchmark of individual tool payloads (not a live
+LLM session bill). Real shell-native agents (Codex, Antigravity, Claude Code) already
+use `rg`, `nl | sed -n`, and `git diff` for bounded reads, and real token totals depend
+heavily on turn count and cached prompt-prefix replay. For live agent token accounting,
+use `eval/agy_ab_eval.py` or paired Codex CLI traces.
 """
 
 import json
@@ -81,7 +79,7 @@ WORKLOADS = [
         "hub_symbol": "FieldInfo.get_default",
         "rg_symbol": "get_default",
         "error_literal": "cannot specify both default and default_factory",
-        "edit_needle": "return self._attributes_set",
+        "edit_needle": "return _fields.resolve_default_value(",
         "edit_comment": "# mvcc bench",
     },
     {

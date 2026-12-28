@@ -67,7 +67,7 @@ interface ParsedArgs {
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string[]>();
-  const booleanFlags = new Set(["json", "force", "no-refs", "help", "version", "v", "h"]);
+  const booleanFlags = new Set(["json", "force", "no-refs", "no-body", "help", "version", "v", "h"]);
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
@@ -91,6 +91,8 @@ function parseArgs(argv: string[]): ParsedArgs {
           flags.set(key, ["true"]);
         }
       }
+    } else if (token === "-q" && i + 1 < argv.length) {
+      flags.set("query", [...(flags.get("query") ?? []), argv[++i]]);
     } else if (token === "-v" || token === "-h") {
       flags.set(token.slice(1), ["true"]);
     } else {
@@ -162,11 +164,13 @@ function main(): void {
       }
 
       case "locate": {
-        const query = positionals.slice(1).join(" ").trim();
-        if (!query) throw new Error("Usage: codemesh locate <query>");
+        const batchQueries = flags.get("query") ?? [];
+        const positionalQuery = positionals.slice(1).join(" ").trim();
+        const queries = [...batchQueries, ...(positionalQuery ? [positionalQuery] : [])];
+        if (queries.length === 0) throw new Error("Usage: codemesh locate <query> | -q <q1> -q <q2>");
         const maxBytes = getInt(flags, "max-bytes");
         const out = engine.locate({
-          query,
+          ...(queries.length === 1 ? { query: queries[0] } : { queries }),
           path: getStr(flags, "path"),
           kind: getStr(flags, "kind") as SymbolKind | undefined,
           limit: getInt(flags, "limit"),
@@ -224,6 +228,7 @@ function main(): void {
             toTx: getInt(flags, "to-tx"),
             path: getStr(flags, "path"),
             sessionId: getStr(flags, "session"),
+            includeBody: !flags.has("no-body"),
           });
           emit(out, formatTxDiff(out, maxBytes));
         } else {

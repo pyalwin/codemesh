@@ -190,6 +190,8 @@ export interface SymbolDelta {
   newSpan?: [number, number];
   oldBodyHash?: string;
   newBodyHash?: string;
+  /** Optional bounded numbered source lines for small modified/added symbols when snapshot-verified. */
+  bodyPreview?: string;
 }
 
 export interface NoteDelta {

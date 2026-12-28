@@ -42,8 +42,14 @@ export declare class InMemorySymbolLookup implements SymbolLookup {
     findUniqueMethodByLeaf(langFam: string, leaf: string): SymbolStub | null;
     findUniqueClassByName(langFam: string, leaf: string): SymbolStub | null;
 }
+export interface UnresolvedImportRecord {
+    fromPath: string;
+    specifier: string;
+    isRelative: boolean;
+    language: string;
+}
 /**
  * Resolve `imports`, `extends`, and `calls` edges for `targetFiles` against the
  * workspace symbol lookup (either in-memory for full index or lazy SQLite for incremental sync).
  */
-export declare function resolveEdgesForFiles(projectRoot: string, targetFiles: FileResolutionUnit[], allFilePaths: Iterable<string>, lookupInput: SymbolLookup | Map<string, SymbolStub[]>): Array<Omit<TxEdge, "xmin" | "xmax">>;
+export declare function resolveEdgesForFiles(projectRoot: string, targetFiles: FileResolutionUnit[], allFilePaths: Iterable<string>, lookupInput: SymbolLookup | Map<string, SymbolStub[]>, unresolvedOut?: UnresolvedImportRecord[]): Array<Omit<TxEdge, "xmin" | "xmax">>;

@@ -4,7 +4,7 @@
  * All hot-path queries operate on strictly typed columns with partial live
  * indexes (`WHERE xmax IS NULL`), avoiding untyped JSON extraction.
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 export function applySchema(db) {
     db.pragma("journal_mode = WAL");
     db.pragma("synchronous = NORMAL");
@@ -179,6 +179,16 @@ export function applySchema(db) {
       payload    TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    -- ═══ UNRESOLVED IMPORTS (INVALIDATE IMPORTERS WHEN TARGET FILE IS CREATED) ═══
+    CREATE TABLE IF NOT EXISTS unresolved_imports (
+      from_path   TEXT NOT NULL,
+      specifier   TEXT NOT NULL,
+      is_relative INTEGER NOT NULL DEFAULT 0,
+      language    TEXT NOT NULL,
+      PRIMARY KEY (from_path, specifier)
+    );
+    CREATE INDEX IF NOT EXISTS idx_unresolved_from ON unresolved_imports(from_path);
   `);
     db.prepare("INSERT OR REPLACE INTO engine_meta (key, value) VALUES ('schema_version', ?)")
         .run(String(SCHEMA_VERSION));

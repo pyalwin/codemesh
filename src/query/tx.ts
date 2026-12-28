@@ -2,9 +2,12 @@
  * `codemesh_tx` — MVCC transaction status, snapshot history, and structural diffs.
  */
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { CodeMeshStore } from "../engine/mvcc.js";
 import type { SyncEngine } from "../engine/sync.js";
 import type { SessionRecord, TxDiff, TxRecord } from "../engine/types.js";
+import { computeCasKey } from "../indexer/parser.js";
 
 export interface TxStatusOutput {
   headTx: number;
@@ -44,9 +47,73 @@ export interface TxDiffInput {
   toTx?: number;
   path?: string;
   sessionId?: string;
+  /** Inline bounded source lines for up to 5 small modified/added symbols (default: true). */
+  includeBody?: boolean;
 }
 
-export function queryTxDiff(store: CodeMeshStore, sync: SyncEngine, input: TxDiffInput): TxDiff {
+const MAX_INLINE_SYMBOLS = 5;
+const MAX_LINES_PER_SYMBOL = 30;
+const MAX_TOTAL_INLINE_LINES = 80;
+
+function attachVerifiedBodyPreviews(
+  store: CodeMeshStore,
+  projectRoot: string,
+  diff: TxDiff,
+  toTx: number,
+): void {
+  if (toTx !== store.getHeadTx()) return;
+  const candidates = diff.symbols.filter(
+    (s) => (s.status === "modified" || s.status === "added") && s.newSpan !== undefined,
+  );
+  if (candidates.length === 0 || candidates.length > MAX_INLINE_SYMBOLS) return;
+
+  const fileLinesCache = new Map<string, string[] | null>();
+  let totalLines = 0;
+
+  for (const sym of candidates) {
+    const [start, end] = sym.newSpan!;
+    const spanLen = end - start + 1;
+    if (spanLen <= 0 || spanLen > MAX_LINES_PER_SYMBOL) continue;
+    if (totalLines + spanLen > MAX_TOTAL_INLINE_LINES) break;
+
+    let lines = fileLinesCache.get(sym.path);
+    if (lines === undefined) {
+      const txFile = store.getFile(sym.path, toTx);
+      if (!txFile) {
+        lines = null;
+      } else {
+        try {
+          const bytes = readFileSync(join(projectRoot, sym.path));
+          if (computeCasKey(txFile.language, bytes) === txFile.fileHash) {
+            lines = bytes.toString("utf-8").split("\n");
+          } else {
+            lines = null;
+          }
+        } catch {
+          lines = null;
+        }
+      }
+      fileLinesCache.set(sym.path, lines);
+    }
+    if (!lines) continue;
+
+    const slice: string[] = [];
+    for (let ln = start; ln <= end && ln <= lines.length; ln++) {
+      slice.push(`${ln}: ${lines[ln - 1]}`);
+    }
+    if (slice.length > 0) {
+      sym.bodyPreview = slice.join("\n");
+      totalLines += slice.length;
+    }
+  }
+}
+
+export function queryTxDiff(
+  store: CodeMeshStore,
+  sync: SyncEngine,
+  projectRoot: string,
+  input: TxDiffInput,
+): TxDiff {
   const headTx = input.toTx !== undefined ? input.toTx : sync.ensureSynced();
 
   let sinceTx = input.sinceTx;
@@ -59,6 +126,10 @@ export function queryTxDiff(store: CodeMeshStore, sync: SyncEngine, input: TxDif
   }
 
   const diff = store.computeDiff(sinceTx, headTx, input.path);
+
+  if (input.includeBody !== false) {
+    attachVerifiedBodyPreviews(store, projectRoot, diff, headTx);
+  }
 
   if (input.sessionId) {
     store.touchSession(input.sessionId, headTx);

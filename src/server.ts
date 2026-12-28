@@ -1,10 +1,6 @@
 /**
  * Codemesh v2 MCP Server — Thin stdio adapter exposing 6 orthogonal MVCC
- * Navigation Memory tools with minimal per-turn schema overhead.
- *
- * Designed as pure navigation memory: tells coding agents WHICH file and
- * EXACT `Lstart-Lend` to read via their native `Read`/`Edit` tools, and
- * tracks exact MVCC deltas (`MODIFIED` vs `MOVED`) across edits and sessions.
+ * navigation tools with ultra-lean schemas to minimize per-turn prefix overhead.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -28,76 +24,74 @@ function text(content: string) {
 export function createServer(engine: CodeMeshEngine): McpServer {
   const server = new McpServer({
     name: "codemesh",
-    version: "2.0.0",
+    version: "2.1.0",
   });
 
   // 1. Macro topology
   server.tool(
     "codemesh_atlas",
-    "Canonical MVCC architecture map of the repo or a directory: modules, hub files, top symbols with exact line ranges, inter-module imports, git co-changes, and pinned notes.",
+    "Repo/dir map: modules, hubs, top symbol spans, imports, co-changes.",
     {
-      path: z.string().optional().describe("Optional subdirectory to zoom into"),
-      depth: z.number().int().min(1).max(4).optional().describe("Directory grouping depth (default: 2)"),
-      asOfTx: z.number().int().min(1).optional().describe("Pin read to a specific MVCC snapshot tx"),
-      sessionId: z.string().optional().describe("Optional session ID to track MVCC watermark"),
-      maxBytes: z.number().int().min(512).max(131072).optional().describe("Max UTF-8 response bytes (default: 12288)"),
+      path: z.string().optional(),
+      depth: z.number().int().min(1).max(4).optional(),
+      asOfTx: z.number().int().min(1).optional(),
+      sessionId: z.string().optional(),
+      maxBytes: z.number().int().min(512).max(131072).optional(),
     },
     async (args) => text(formatAtlas(engine.atlas(args), args.maxBytes)),
   );
 
-  // 2. Unified multi-index locator
+  // 2. Unified multi-index locator (supports batching up to 8 queries in one call)
   server.tool(
     "codemesh_locate",
-    "Locate definitions and body references across symbols, FTS5, trigrams, and exact text. Maps every hit to its enclosing symbol and exact file:Lstart-Lend for native Read.",
+    "Find symbol defs & body refs (exact/FTS5/trigram/text) with enclosing file:Lstart-Lend. Prefer `queries` array to batch multiple lookups in 1 turn.",
     {
-      query: z.string().min(1).describe("Symbol name, path:Symbol, concept, or literal text/error string"),
-      path: z.string().optional().describe("Restrict search to a file or directory"),
+      query: z.string().min(1).optional().describe("Single symbol, path:Symbol, concept, or literal"),
+      queries: z.array(z.string().min(1)).min(1).max(8).optional().describe("Batch up to 8 queries in 1 call"),
+      path: z.string().optional(),
       kind: z
         .enum(["class", "interface", "struct", "enum", "function", "method", "type", "const", "variable"])
-        .optional()
-        .describe("Filter definitions by symbol kind"),
-      limit: z.number().int().min(1).max(30).optional().describe("Max definitions & references (default: 12)"),
-      includeReferences: z.boolean().optional().describe("Include span-projected body references (default: true)"),
-      asOfTx: z.number().int().min(1).optional().describe("Pin read to a specific MVCC snapshot tx"),
-      sessionId: z.string().optional().describe("Optional session ID to track MVCC watermark"),
-      maxBytes: z.number().int().min(512).max(131072).optional().describe("Max UTF-8 response bytes (default: 12288)"),
+        .optional(),
+      limit: z.number().int().min(1).max(30).optional(),
+      includeReferences: z.boolean().optional(),
+      asOfTx: z.number().int().min(1).optional(),
+      sessionId: z.string().optional(),
+      maxBytes: z.number().int().min(512).max(131072).optional(),
     },
-    async (args) => text(formatLocate(engine.locate(args), args.maxBytes)),
+    async (args) => {
+      if (!args.query && (!args.queries || args.queries.length === 0)) {
+        throw new Error("Provide `query` or `queries`");
+      }
+      return text(formatLocate(engine.locate(args), args.maxBytes));
+    },
   );
 
   // 3. Lossless AST outlines (CAS-backed)
   server.tool(
     "codemesh_outline",
-    "Lossless AST skeleton for 1-8 files or classes (imports, signatures, 1-line docs, direct calls, exact Lstart-Lend) so native Read jumps straight to target lines instead of dumping whole files.",
+    "AST skeleton for 1-8 files or path:Symbol targets with exact Lstart-Lend; `sinceTx` short-circuits unchanged files.",
     {
-      targets: z
-        .array(z.string().min(1))
-        .min(1)
-        .max(8)
-        .describe("File paths (e.g. 'src/a.ts') or class/symbol targets ('src/a.ts:MyClass')"),
-      sinceTx: z.number().int().min(1).optional().describe("Short-circuit unchanged files since this MVCC tx"),
-      asOfTx: z.number().int().min(1).optional().describe("Pin read to a specific MVCC snapshot tx"),
-      sessionId: z.string().optional().describe("Optional session ID to track MVCC watermark"),
-      maxBytes: z.number().int().min(512).max(131072).optional().describe("Max UTF-8 response bytes (default: 12288)"),
+      targets: z.array(z.string().min(1)).min(1).max(8),
+      sinceTx: z.number().int().min(1).optional(),
+      asOfTx: z.number().int().min(1).optional(),
+      sessionId: z.string().optional(),
+      maxBytes: z.number().int().min(512).max(131072).optional(),
     },
     async (args) => text(formatOutline(engine.outline(args), args.maxBytes)),
   );
 
-  // 4. Multi-hop relational dependency & call flow
+  // 4. Multi-hop relational dependency & call flow (clamps depth > 3 instead of erroring)
   server.tool(
     "codemesh_graph",
-    "Traverse callers, callees, imports, extends/implements, and git co-changes around a file or symbol with resolved/inferred confidence and exact file:Lstart-Lend at every hop.",
+    "Callers, callees, imports, extends, and co-changes around a file or symbol (depth clamped to max 3; skips overload stubs).",
     {
-      target: z.string().min(1).describe("File path, path:Symbol, symbol ID, or unique symbol name"),
-      direction: z.enum(["out", "in", "both"]).optional().describe("Traversal direction (default: both)"),
-      depth: z.number().int().min(1).max(3).optional().describe("Max hop depth (default: 2)"),
-      edgeTypes: z
-        .array(z.enum(["imports", "extends", "calls", "co_changes"]))
-        .optional()
-        .describe("Filter edge types"),
-      asOfTx: z.number().int().min(1).optional().describe("Pin read to a specific MVCC snapshot tx"),
-      sessionId: z.string().optional().describe("Optional session ID to track MVCC watermark"),
-      maxBytes: z.number().int().min(512).max(131072).optional().describe("Max UTF-8 response bytes (default: 12288)"),
+      target: z.string().min(1),
+      direction: z.enum(["out", "in", "both"]).optional(),
+      depth: z.number().int().min(1).optional(),
+      edgeTypes: z.array(z.enum(["imports", "extends", "calls", "co_changes"])).optional(),
+      asOfTx: z.number().int().min(1).optional(),
+      sessionId: z.string().optional(),
+      maxBytes: z.number().int().min(512).max(131072).optional(),
     },
     async (args) => text(formatGraph(engine.graph(args), args.maxBytes)),
   );
@@ -105,14 +99,15 @@ export function createServer(engine: CodeMeshEngine): McpServer {
   // 5. MVCC transaction status & structural delta
   server.tool(
     "codemesh_tx",
-    "MVCC snapshot status or structural diff between transactions: distinguishes MODIFIED bodies (re-read) from MOVED line shifts (body unchanged, skip re-read).",
+    "MVCC tx status or structural diff (MODIFIED bodies with inline preview vs MOVED line shifts).",
     {
-      action: z.enum(["status", "diff"]).describe("'status' for current HEAD/history; 'diff' for structural delta"),
-      sinceTx: z.number().int().min(0).optional().describe("Baseline MVCC tx for 'diff' (defaults to session watermark or HEAD-1)"),
-      toTx: z.number().int().min(1).optional().describe("Target MVCC tx for 'diff' (defaults to live HEAD)"),
-      path: z.string().optional().describe("Restrict 'diff' to a file or directory"),
-      sessionId: z.string().optional().describe("Session ID for automatic watermark tracking"),
-      maxBytes: z.number().int().min(512).max(131072).optional().describe("Max UTF-8 response bytes (default: 12288)"),
+      action: z.enum(["status", "diff"]),
+      sinceTx: z.number().int().min(0).optional(),
+      toTx: z.number().int().min(1).optional(),
+      path: z.string().optional(),
+      includeBody: z.boolean().optional(),
+      sessionId: z.string().optional(),
+      maxBytes: z.number().int().min(512).max(131072).optional(),
     },
     async (args) => {
       if (args.action === "status") {
@@ -125,15 +120,15 @@ export function createServer(engine: CodeMeshEngine): McpServer {
   // 6. Content-addressed verified memory notes
   server.tool(
     "codemesh_memory",
-    "Pin or list concise invariants bound to a file or symbol's content hash. Survives line moves & rollbacks via MVCC and auto-surfaces inside atlas/locate/outline/graph.",
+    "Pin or list hash-bound invariants on files/symbols with automatic MVCC freshness.",
     {
-      action: z.enum(["pin", "list"]).describe("'pin' to attach a verified note; 'list' to view notes with freshness"),
-      target: z.string().optional().describe("File path, path:Symbol, symbol ID, or unique symbol name (required for 'pin')"),
-      note: z.string().optional().describe("Concise invariant or architectural note (required for 'pin')"),
-      status: z.enum(["verified", "hypothesis"]).optional().describe("Confidence label (default: verified)"),
-      path: z.string().optional().describe("Filter 'list' to a file or directory"),
-      asOfTx: z.number().int().min(1).optional().describe("Evaluate freshness at a specific MVCC tx"),
-      maxBytes: z.number().int().min(512).max(131072).optional().describe("Max UTF-8 response bytes (default: 12288)"),
+      action: z.enum(["pin", "list"]),
+      target: z.string().optional(),
+      note: z.string().optional(),
+      status: z.enum(["verified", "hypothesis"]).optional(),
+      path: z.string().optional(),
+      asOfTx: z.number().int().min(1).optional(),
+      maxBytes: z.number().int().min(512).max(131072).optional(),
     },
     async (args) => {
       if (args.action === "pin") {

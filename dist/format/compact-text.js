@@ -79,33 +79,52 @@ export function formatAtlas(out, maxBytes) {
     return enforceBudget(lines, maxBytes);
 }
 // ─── 2. Locate ──────────────────────────────────────────────────────
-export function formatLocate(out, maxBytes) {
-    const lines = [
-        `[tx:${out.txId}] locate "${out.query}" | ${out.definitions.length}/${out.totalDefinitions} defs, ${out.references.length}/${out.totalReferences} refs`,
-    ];
+function appendLocateBody(lines, out, indentPrefix = "") {
     if (out.definitions.length > 0) {
-        lines.push("", "# Definitions (read exact ranges with native Read)");
+        lines.push(`${indentPrefix}# Definitions`);
         for (const d of out.definitions) {
             const docTag = d.doc ? `  # ${d.doc}` : "";
-            lines.push(`  ${d.path}:L${d.lineStart}-${d.lineEnd}  ${d.kind} ${d.name}  [in:${d.incoming} out:${d.outgoing} ${d.matchReason}]`);
+            lines.push(`${indentPrefix}  ${d.path}:L${d.lineStart}-${d.lineEnd}  ${d.kind} ${d.name}  [in:${d.incoming} out:${d.outgoing} ${d.matchReason}]`);
             if (d.signature)
-                lines.push(`    sig: ${d.signature}${docTag}`);
+                lines.push(`${indentPrefix}    sig: ${d.signature}${docTag}`);
             for (const n of d.notes)
-                lines.push(`    ${formatNoteTag(n)}`);
+                lines.push(`${indentPrefix}    ${formatNoteTag(n)}`);
         }
     }
     if (out.references.length > 0) {
-        lines.push("", "# References (body hits projected to enclosing symbol)");
+        lines.push(`${indentPrefix}# References (body hits -> enclosing symbol)`);
         for (const r of out.references) {
             const owner = r.enclosingSymbol
                 ? `in ${r.enclosingSymbol.kind} ${r.enclosingSymbol.name} [L${r.enclosingSymbol.lineStart}-${r.enclosingSymbol.lineEnd}]`
                 : "module-level";
-            lines.push(`  ${r.path}:L${r.line} (${owner})  | ${r.snippet}`);
+            lines.push(`${indentPrefix}  ${r.path}:L${r.line} (${owner})  | ${r.snippet}`);
         }
     }
-    if (out.definitions.length === 0 && out.references.length === 0) {
-        lines.push("  (no matches — broaden query or check codemesh_atlas)");
+    if (out.referencesIncomplete) {
+        lines.push(`${indentPrefix}  [incomplete body search: ${out.referencesNote ?? "snapshot verification required"}]`);
     }
+    if (out.definitions.length === 0 && out.references.length === 0) {
+        lines.push(`${indentPrefix}  (no matches)`);
+    }
+}
+export function formatLocate(out, maxBytes) {
+    if (out.batch && out.batch.length > 1) {
+        const lines = [
+            `[tx:${out.txId}] locate batch (${out.batch.length} queries) | ${out.definitions.length}/${out.totalDefinitions} defs, ${out.references.length}/${out.totalReferences} refs`,
+        ];
+        for (const sub of out.batch) {
+            lines.push("", `## "${sub.query}" (${sub.definitions.length}/${sub.totalDefinitions} defs, ${sub.references.length}/${sub.totalReferences} refs)`);
+            appendLocateBody(lines, sub);
+        }
+        return enforceBudget(lines, maxBytes);
+    }
+    const lines = [
+        `[tx:${out.txId}] locate "${out.query}" | ${out.definitions.length}/${out.totalDefinitions} defs, ${out.references.length}/${out.totalReferences} refs`,
+    ];
+    if (out.definitions.length > 0 || out.references.length > 0 || out.referencesIncomplete) {
+        lines.push("");
+    }
+    appendLocateBody(lines, out);
     return enforceBudget(lines, maxBytes);
 }
 // ─── 3. Outline ─────────────────────────────────────────────────────
@@ -151,7 +170,13 @@ export function formatGraph(out, maxBytes) {
     }
     const r = out.root;
     const rootSpan = r.lineStart && r.lineEnd ? `:L${r.lineStart}-${r.lineEnd}` : "";
-    const lines = [`[tx:${out.txId}] graph ${r.kind} ${r.name} (${r.path}${rootSpan})`];
+    const hints = [];
+    if (out.clampedDepthFrom !== undefined)
+        hints.push(`depth clamped ${out.clampedDepthFrom}->3`);
+    if (out.overloadsSkipped)
+        hints.push(`${out.overloadsSkipped} overload stub${out.overloadsSkipped === 1 ? "" : "s"} skipped`);
+    const hintStr = hints.length > 0 ? ` [${hints.join("; ")}]` : "";
+    const lines = [`[tx:${out.txId}] graph ${r.kind} ${r.name} (${r.path}${rootSpan})${hintStr}`];
     if (r.signature)
         lines.push(`  sig: ${r.signature}`);
     for (const n of r.notes)
@@ -232,13 +257,18 @@ export function formatTxDiff(diff, maxBytes) {
         for (const sym of nonMoved) {
             const tag = sym.status.toUpperCase().padEnd(8);
             if (sym.status === "modified") {
-                lines.push(`  ${tag} ${sym.path}:${sym.name}  L${sym.oldSpan[0]}-${sym.oldSpan[1]} -> L${sym.newSpan[0]}-${sym.newSpan[1]}  (body changed — re-read)`);
+                lines.push(`  ${tag} ${sym.path}:${sym.name}  L${sym.oldSpan[0]}-${sym.oldSpan[1]} -> L${sym.newSpan[0]}-${sym.newSpan[1]}  (body changed)`);
             }
             else if (sym.status === "added") {
                 lines.push(`  ${tag} ${sym.path}:L${sym.newSpan[0]}-${sym.newSpan[1]}  ${sym.kind} ${sym.name}`);
             }
             else {
                 lines.push(`  ${tag} ${sym.path}:L${sym.oldSpan[0]}-${sym.oldSpan[1]}  ${sym.kind} ${sym.name}`);
+            }
+            if (sym.bodyPreview) {
+                for (const pl of sym.bodyPreview.split("\n")) {
+                    lines.push(`    | ${pl}`);
+                }
             }
         }
         for (const [filePath, movedSyms] of movedByFile) {

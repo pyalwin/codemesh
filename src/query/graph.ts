@@ -39,6 +39,10 @@ export interface GraphOutput {
   txId: number;
   status: "ok" | "not_found" | "ambiguous";
   target: string;
+  /** Set when requested depth exceeded max (3) and was clamped gracefully instead of erroring. */
+  clampedDepthFrom?: number;
+  /** Count of same-file overload/declaration stubs skipped when auto-selecting concrete implementation. */
+  overloadsSkipped?: number;
   root?: {
     id: string;
     path: string;
@@ -55,11 +59,47 @@ export interface GraphOutput {
   coChanges: Array<{ path: string; count: number; confidence: number }>;
 }
 
+function isOverloadStub(sym: TxSymbol): boolean {
+  const sig = sym.signature.trim();
+  if (sig.startsWith("@overload")) return true;
+  if (sig.endsWith("...") || sig.endsWith(";")) return true;
+  return false;
+}
+
+/**
+ * When multiple symbols share the exact same `(path, name)` (e.g. Python `@overload`
+ * stubs + concrete `def`, or TypeScript function overload signatures + implementation),
+ * pick the unique concrete implementation automatically instead of forcing an extra
+ * disambiguation round-trip.
+ */
+function disambiguateSameFileOverloads(candidates: TxSymbol[]): { sym: TxSymbol; skipped: number } | null {
+  if (candidates.length <= 1) return null;
+  const first = candidates[0];
+  if (!candidates.every((c) => c.path === first.path && c.name === first.name)) return null;
+  const concrete = candidates.filter((c) => !isOverloadStub(c));
+  if (concrete.length === 1) {
+    return { sym: concrete[0], skipped: candidates.length - 1 };
+  }
+  // Fallback: if all have similar signatures (e.g. decorator not on signature line),
+  // check if one has a real multi-line body while the others are stub-sized (<= 4 lines).
+  const bySpan = [...candidates].sort((a, b) => (b.lineEnd - b.lineStart) - (a.lineEnd - a.lineStart));
+  const largestSpan = bySpan[0].lineEnd - bySpan[0].lineStart;
+  const secondSpan = bySpan[1].lineEnd - bySpan[1].lineStart;
+  if (largestSpan >= 4 && secondSpan <= 3 && largestSpan >= secondSpan * 2) {
+    return { sym: bySpan[0], skipped: candidates.length - 1 };
+  }
+  return null;
+}
+
 function resolveTarget(
   store: CodeMeshStore,
   rawTarget: string,
   txId: number,
-): { kind: "file"; file: TxFile } | { kind: "symbol"; sym: TxSymbol } | { kind: "ambiguous"; candidates: TxSymbol[] } | { kind: "not_found" } {
+):
+  | { kind: "file"; file: TxFile }
+  | { kind: "symbol"; sym: TxSymbol; overloadsSkipped?: number }
+  | { kind: "ambiguous"; candidates: TxSymbol[] }
+  | { kind: "not_found" } {
   const t = rawTarget.trim();
   if (!t) return { kind: "not_found" };
 
@@ -72,6 +112,15 @@ function resolveTarget(
     return s ? { kind: "symbol", sym: s } : { kind: "not_found" };
   }
 
+  const pickOrAmbiguous = (
+    hits: TxSymbol[],
+  ): { kind: "symbol"; sym: TxSymbol; overloadsSkipped?: number } | { kind: "ambiguous"; candidates: TxSymbol[] } => {
+    if (hits.length === 1) return { kind: "symbol", sym: hits[0] };
+    const dis = disambiguateSameFileOverloads(hits);
+    if (dis) return { kind: "symbol", sym: dis.sym, overloadsSkipped: dis.skipped };
+    return { kind: "ambiguous", candidates: hits };
+  };
+
   // Exact file path?
   const clean = t.replace(/^(\.\/)+/, "");
   const asFile = store.getFile(clean, txId);
@@ -83,22 +132,18 @@ function resolveTarget(
     const p = clean.slice(0, colon);
     const name = clean.slice(colon + 1);
     const hits = store.getSymbols({ asOfTx: txId, path: p, name });
-    if (hits.length === 1) return { kind: "symbol", sym: hits[0] };
-    if (hits.length > 1) return { kind: "ambiguous", candidates: hits };
+    if (hits.length > 0) return pickOrAmbiguous(hits);
     const leafHits = store.getSymbols({ asOfTx: txId, path: p, leafName: name });
-    if (leafHits.length === 1) return { kind: "symbol", sym: leafHits[0] };
-    if (leafHits.length > 1) return { kind: "ambiguous", candidates: leafHits };
+    if (leafHits.length > 0) return pickOrAmbiguous(leafHits);
   }
 
   // Exact qualified symbol name?
   const byName = store.getSymbols({ asOfTx: txId, name: t });
-  if (byName.length === 1) return { kind: "symbol", sym: byName[0] };
-  if (byName.length > 1) return { kind: "ambiguous", candidates: byName };
+  if (byName.length > 0) return pickOrAmbiguous(byName);
 
   // Exact leaf symbol name?
   const byLeaf = store.getSymbols({ asOfTx: txId, leafName: t });
-  if (byLeaf.length === 1) return { kind: "symbol", sym: byLeaf[0] };
-  if (byLeaf.length > 1) return { kind: "ambiguous", candidates: byLeaf };
+  if (byLeaf.length > 0) return pickOrAmbiguous(byLeaf);
 
   return { kind: "not_found" };
 }
@@ -108,7 +153,9 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
   if (input.sessionId) store.touchSession(input.sessionId, txId);
 
   const direction = input.direction ?? "both";
-  const maxDepth = Math.max(1, Math.min(3, input.depth ?? 2));
+  const requestedDepth = input.depth ?? 2;
+  const maxDepth = Math.max(1, Math.min(3, requestedDepth));
+  const clampedDepthFrom = requestedDepth > 3 ? requestedDepth : undefined;
   const resolved = resolveTarget(store, input.target, txId);
 
   if (resolved.kind === "not_found") {
@@ -234,6 +281,8 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
     txId,
     status: "ok",
     target: input.target,
+    ...(clampedDepthFrom !== undefined ? { clampedDepthFrom } : {}),
+    ...(resolved.kind === "symbol" && resolved.overloadsSkipped ? { overloadsSkipped: resolved.overloadsSkipped } : {}),
     root:
       resolved.kind === "file"
         ? {

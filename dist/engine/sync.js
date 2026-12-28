@@ -9,12 +9,12 @@
  * - Editing 1 file creates a single atomic MVCC delta transaction (~5-15ms),
  *   re-linking both the edited file and any files whose outgoing edges pointed into it.
  */
-import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative } from "node:path";
 import ignore from "ignore";
-import { getSupportedExtensions } from "../indexer/languages.js";
-import { parseFileContent } from "../indexer/parser.js";
+import { getLanguageConfig, getSupportedExtensions } from "../indexer/languages.js";
+import { computeCasKey, parseFileContent } from "../indexer/parser.js";
+import { ImportResolver } from "../indexer/import-resolver.js";
 import { languageFamilyForPath, materializeFileSymbols, resolveEdgesForFiles, } from "../indexer/call-binder.js";
 import { analyzeGitHistory, getGitHead } from "../indexer/git-intel.js";
 import { computeLivePageRanks } from "../indexer/pagerank.js";
@@ -100,9 +100,6 @@ const ALWAYS_IGNORED = [
     ".cache",
     ".pytest_cache",
 ];
-function sha256(bytes) {
-    return createHash("sha256").update(bytes).digest("hex");
-}
 export class SyncEngine {
     store;
     projectRoot;
@@ -150,6 +147,9 @@ export class SyncEngine {
         const toCommit = [];
         const statOnlyUpdates = [];
         const processCandidate = (entry, isNew) => {
+            const langConfig = getLanguageConfig(entry.relPath);
+            if (!langConfig)
+                return;
             let bytes;
             try {
                 bytes = readFileSync(entry.absPath);
@@ -157,15 +157,15 @@ export class SyncEngine {
             catch {
                 return;
             }
-            const fileHash = sha256(bytes);
+            const fileHash = computeCasKey(langConfig.name, bytes);
             const prev = liveByPath.get(entry.relPath);
-            if (!isNew && !options.force && prev && prev.fileHash === fileHash) {
+            if (!isNew && !options.force && prev && prev.fileHash === fileHash && prev.language === langConfig.name) {
                 // Content identical (e.g. `touch` or revert to identical bytes) -> refresh stat only
                 statOnlyUpdates.push({ path: entry.relPath, mtimeMs: entry.mtimeMs, size: entry.size });
                 return;
             }
             let facts = this.store.getCasFile(fileHash);
-            if (facts) {
+            if (facts && facts.language === langConfig.name) {
                 casHits++;
             }
             else {
@@ -251,13 +251,33 @@ export class SyncEngine {
                 }
             }
             const changedAndDeletedSet = new Set([...structuralPaths, ...bodyOnlyPaths]);
-            // Only files pointing INTO structurally changed or deleted files need edge re-linking
+            // Only files pointing INTO structurally changed or deleted files need edge re-linking,
+            // PLUS any existing files with unresolved imports now satisfied by newly added files.
             const affectedDependentPaths = new Set();
             if (!isInitial && structuralPaths.length > 0) {
                 for (const p of structuralPaths) {
                     for (const edge of this.store.getEdges({ toPath: p })) {
                         if (!changedAndDeletedSet.has(edge.fromPath) && diskMap.has(edge.fromPath)) {
                             affectedDependentPaths.add(edge.fromPath);
+                        }
+                    }
+                }
+            }
+            const newlyAddedPaths = prepared.filter((item) => item.isNew).map((item) => item.entry.relPath);
+            if (!isInitial && newlyAddedPaths.length > 0) {
+                const unresolvedRows = this.store.db
+                    .prepare("SELECT from_path, specifier, is_relative, language FROM unresolved_imports")
+                    .all();
+                if (unresolvedRows.length > 0) {
+                    const addedResolver = new ImportResolver(this.projectRoot, newlyAddedPaths);
+                    for (const row of unresolvedRows) {
+                        if (changedAndDeletedSet.has(row.from_path) || !diskMap.has(row.from_path))
+                            continue;
+                        if (affectedDependentPaths.has(row.from_path))
+                            continue;
+                        const resolved = addedResolver.resolve({ specifier: row.specifier, bindings: [], isRelative: row.is_relative === 1, lineNumber: 0 }, row.from_path, row.language);
+                        if (resolved) {
+                            affectedDependentPaths.add(row.from_path);
                         }
                     }
                 }
@@ -319,9 +339,23 @@ export class SyncEngine {
             else {
                 lookup = new LazySqliteSymbolLookup(this.store);
             }
-            const resolvedEdges = resolveEdgesForFiles(this.projectRoot, unitsToResolve, allLivePaths, lookup);
+            const unresolvedOut = [];
+            const resolvedEdges = resolveEdgesForFiles(this.projectRoot, unitsToResolve, allLivePaths, lookup, unresolvedOut);
             this.store.insertEdgeVersions(resolvedEdges, newTx);
             edgesCreated = resolvedEdges.length;
+            // Refresh `unresolved_imports` for deleted and re-resolved files
+            const pathsToRefreshUnresolved = [...deletedPaths, ...unitsToResolve.map((u) => u.path)];
+            if (pathsToRefreshUnresolved.length > 0) {
+                const delStmt = this.store.db.prepare("DELETE FROM unresolved_imports WHERE from_path = ?");
+                for (const p of pathsToRefreshUnresolved)
+                    delStmt.run(p);
+            }
+            if (unresolvedOut.length > 0) {
+                const insStmt = this.store.db.prepare("INSERT OR REPLACE INTO unresolved_imports (from_path, specifier, is_relative, language) VALUES (?, ?, ?, ?)");
+                for (const u of unresolvedOut) {
+                    insStmt.run(u.fromPath, u.specifier, u.isRelative ? 1 : 0, u.language);
+                }
+            }
             return newTx;
         });
         // Step 5: Optional Git intelligence (default on initial full index)

@@ -1,6 +1,6 @@
 /**
  * `codemesh_locate` — Multi-index unified locator (Exact B-Tree + FTS5 + Trigram +
- * Span-Projected Body Search).
+ * Span-Projected Body Search) with MVCC snapshot isolation and multi-query batching.
  *
  * Eliminates the v1 blind spot where symbol-only search missed body text, error
  * strings, attributes, or dynamic receiver calls. Separates Definitions from
@@ -8,14 +8,18 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { CodeMeshStore } from "../engine/mvcc.js";
 import type { SyncEngine } from "../engine/sync.js";
-import type { ResolvedNote, SymbolKind, TxSymbol } from "../engine/types.js";
+import type { ResolvedNote, SymbolKind, TxFile, TxSymbol } from "../engine/types.js";
+import { computeCasKey } from "../indexer/parser.js";
 
 export interface LocateInput {
-  query: string;
+  /** Single query string (symbol name, path:Symbol, concept, or literal text). */
+  query?: string;
+  /** Batch up to 8 queries in one turn to avoid sequential search round-trips. */
+  queries?: string[];
   path?: string;
   kind?: SymbolKind;
   limit?: number;
@@ -60,6 +64,13 @@ export interface LocateOutput {
   totalDefinitions: number;
   references: LocatedReference[];
   totalReferences: number;
+  /** True when body reference search was skipped or filtered to preserve pinned `asOfTx` snapshot isolation. */
+  referencesIncomplete?: boolean;
+  /** Count of files on disk whose content no longer matched the pinned `asOfTx` snapshot. */
+  skippedStaleFiles?: number;
+  referencesNote?: string;
+  /** Present when multiple queries were passed in `queries`. */
+  batch?: LocateOutput[];
 }
 
 function tokenize(text: string): string[] {
@@ -80,6 +91,44 @@ function termCoverage(sym: TxSymbol, queryTerms: string[]): number {
   let hits = 0;
   for (const t of queryTerms) if (hay.has(t)) hits++;
   return hits;
+}
+
+function verifySnapshotFileOnDisk(projectRoot: string, file: TxFile): boolean {
+  try {
+    const bytes = readFileSync(join(projectRoot, file.path));
+    return computeCasKey(file.language, bytes) === file.fileHash;
+  } catch {
+    return false;
+  }
+}
+
+function countDriftedSnapshotFiles(
+  projectRoot: string,
+  snapshotFiles: Map<string, TxFile>,
+  verifiedCache: Map<string, boolean>,
+): number {
+  let drifted = 0;
+  for (const [relPath, txFile] of snapshotFiles) {
+    const cached = verifiedCache.get(relPath);
+    if (cached !== undefined) {
+      if (!cached) drifted++;
+      continue;
+    }
+    try {
+      const st = statSync(join(projectRoot, relPath));
+      if (st.mtimeMs === txFile.mtimeMs && st.size === txFile.size) {
+        verifiedCache.set(relPath, true);
+        continue;
+      }
+      const ok = verifySnapshotFileOnDisk(projectRoot, txFile);
+      verifiedCache.set(relPath, ok);
+      if (!ok) drifted++;
+    } catch {
+      verifiedCache.set(relPath, false);
+      drifted++;
+    }
+  }
+  return drifted;
 }
 
 function searchBodyLines(
@@ -122,7 +171,6 @@ function searchBodyLines(
     const hits: Array<{ path: string; line: number; text: string }> = [];
     for (const rawLine of stdout.split("\n")) {
       if (!rawLine) continue;
-      // rg format: <path>:<line>:<text> (or <line>:<text> if target was a single file)
       let relPath: string;
       let lineNum: number;
       let text: string;
@@ -173,19 +221,25 @@ function searchBodyLines(
   return hits;
 }
 
-export function queryLocate(
+function runSingleLocate(
   store: CodeMeshStore,
-  sync: SyncEngine,
   projectRoot: string,
-  input: LocateInput,
+  txId: number,
+  isPinned: boolean,
+  headTx: number,
+  rawQuery: string,
+  opts: {
+    pathPrefix?: string;
+    kind?: SymbolKind;
+    limit: number;
+    includeRefs: boolean;
+    snapshotFiles?: Map<string, TxFile>;
+    verifiedCache?: Map<string, boolean>;
+    notesByTarget?: Map<string, ResolvedNote[]>;
+  },
 ): LocateOutput {
-  const txId = input.asOfTx !== undefined ? input.asOfTx : sync.ensureSynced();
-  if (input.sessionId) store.touchSession(input.sessionId, txId);
-
-  const query = input.query.trim();
-  const limit = Math.max(1, Math.min(30, input.limit ?? 12));
-  const pathPrefix = input.path ? input.path.replace(/^(\.\/)+/, "").replace(/\/+$/, "") : undefined;
-  const includeRefs = input.includeReferences ?? true;
+  const query = rawQuery.trim();
+  const { pathPrefix, kind, limit, includeRefs } = opts;
 
   if (!query) {
     return { txId, query, definitions: [], totalDefinitions: 0, references: [], totalReferences: 0 };
@@ -195,7 +249,7 @@ export function queryLocate(
   const byId = new Map<string, Candidate>();
 
   const add = (sym: TxSymbol, tier: number, reason: LocatedDefinition["matchReason"], rank: number): void => {
-    if (input.kind && sym.kind !== input.kind) return;
+    if (kind && sym.kind !== kind) return;
     const prev = byId.get(sym.id);
     if (!prev || tier < prev.tier || (tier === prev.tier && rank > prev.rank)) {
       byId.set(sym.id, { sym, tier, reason, rank });
@@ -219,11 +273,11 @@ export function queryLocate(
   }
 
   // 2. Exact qualified name & exact leaf name
-  for (const s of store.getSymbols({ asOfTx: txId, pathPrefix, name: query, kind: input.kind })) {
+  for (const s of store.getSymbols({ asOfTx: txId, pathPrefix, name: query, kind })) {
     add(s, 1, "exact_name", Number.POSITIVE_INFINITY);
   }
   if (!/[.\s/:]/.test(query)) {
-    for (const s of store.getSymbols({ asOfTx: txId, pathPrefix, leafName: query, kind: input.kind })) {
+    for (const s of store.getSymbols({ asOfTx: txId, pathPrefix, leafName: query, kind })) {
       add(s, s.name === query ? 1 : 2, s.name === query ? "exact_name" : "exact_leaf", Number.POSITIVE_INFINITY);
     }
   }
@@ -231,52 +285,87 @@ export function queryLocate(
   // 3. FTS5 lexical search
   const hasExactDef = [...byId.values()].some((c) => c.tier <= 2);
   if (!hasExactDef) {
-    for (const hit of store.searchFts(query, { asOfTx: txId, pathPrefix, kind: input.kind, limit: 40 })) {
+    for (const hit of store.searchFts(query, { asOfTx: txId, pathPrefix, kind, limit: 40 })) {
       add(hit.symbol, 3, "fts", hit.rank);
     }
   }
 
-  // 4. Span-projected body references (computed before trigram fallback so exact literal hits suppress noisy fuzzy padding)
+  // 4. Span-projected body references (strictly verified against snapshot when pinned via `asOfTx`)
   const references: LocatedReference[] = [];
   let totalReferences = 0;
+  let referencesIncomplete = false;
+  let skippedStaleFiles = 0;
+  let referencesNote: string | undefined;
 
-  if (includeRefs && (input.asOfTx === undefined || input.asOfTx === store.getHeadTx())) {
-    const exactDefLines = new Set(
-      [...byId.values()].filter((c) => c.tier <= 2).map((c) => `${c.sym.path}:${c.sym.lineStart}`),
-    );
-    const liveFiles = new Set(store.getFiles(txId, pathPrefix).map((f) => f.path));
-    const rawHits = searchBodyLines(projectRoot, query, liveFiles, pathPrefix, 60);
+  if (includeRefs) {
+    if (isPinned && txId !== headTx) {
+      referencesIncomplete = true;
+      referencesNote = `body search skipped for historical snapshot tx:${txId} (head is tx:${headTx})`;
+    } else {
+      const snapshotFiles =
+        opts.snapshotFiles ?? new Map(store.getFiles(txId, pathPrefix).map((f) => [f.path, f]));
+      const verifiedCache = opts.verifiedCache ?? new Map<string, boolean>();
+      const livePaths = new Set(snapshotFiles.keys());
 
-    const seenEnclosing = new Set<string>();
-    const projected: LocatedReference[] = [];
-    for (const hit of rawHits) {
-      if (exactDefLines.has(`${hit.path}:${hit.line}`)) continue;
-      const owner = store.findEnclosingSymbol(hit.path, hit.line, txId);
-      const dedupKey = owner ? `${owner.id}:${hit.line}` : `${hit.path}:${hit.line}`;
-      if (seenEnclosing.has(dedupKey)) continue;
-      seenEnclosing.add(dedupKey);
-      projected.push({
-        path: hit.path,
-        line: hit.line,
-        snippet: hit.text,
-        enclosingSymbol: owner
-          ? {
-              id: owner.id,
-              name: owner.name,
-              kind: owner.kind,
-              lineStart: owner.lineStart,
-              lineEnd: owner.lineEnd,
-            }
-          : null,
-      });
+      const exactDefLines = new Set(
+        [...byId.values()].filter((c) => c.tier <= 2).map((c) => `${c.sym.path}:${c.sym.lineStart}`),
+      );
+      const rawHits = searchBodyLines(projectRoot, query, livePaths, pathPrefix, 60);
+
+      const seenEnclosing = new Set<string>();
+      const projected: LocatedReference[] = [];
+      for (const hit of rawHits) {
+        if (exactDefLines.has(`${hit.path}:${hit.line}`)) continue;
+
+        // When pinned via `asOfTx`, verify the file on disk still matches the snapshot's CAS hash!
+        // Never leak unsynced disk edits into a pinned historical/head snapshot query.
+        if (isPinned) {
+          const txFile = snapshotFiles.get(hit.path);
+          if (!txFile) continue;
+          let verified = verifiedCache.get(hit.path);
+          if (verified === undefined) {
+            verified = verifySnapshotFileOnDisk(projectRoot, txFile);
+            verifiedCache.set(hit.path, verified);
+          }
+          if (!verified) continue;
+        }
+
+        const owner = store.findEnclosingSymbol(hit.path, hit.line, txId);
+        const dedupKey = owner ? `${owner.id}:${hit.line}` : `${hit.path}:${hit.line}`;
+        if (seenEnclosing.has(dedupKey)) continue;
+        seenEnclosing.add(dedupKey);
+        projected.push({
+          path: hit.path,
+          line: hit.line,
+          snippet: hit.text,
+          enclosingSymbol: owner
+            ? {
+                id: owner.id,
+                name: owner.name,
+                kind: owner.kind,
+                lineStart: owner.lineStart,
+                lineEnd: owner.lineEnd,
+              }
+            : null,
+        });
+      }
+
+      if (isPinned) {
+        skippedStaleFiles = countDriftedSnapshotFiles(projectRoot, snapshotFiles, verifiedCache);
+        if (skippedStaleFiles > 0) {
+          referencesIncomplete = true;
+          referencesNote = `skipped ${skippedStaleFiles} file(s) modified on disk since pinned tx:${txId}`;
+        }
+      }
+
+      totalReferences = projected.length;
+      references.push(...projected.slice(0, limit));
     }
-    totalReferences = projected.length;
-    references.push(...projected.slice(0, limit));
   }
 
   // 5. Trigram fuzzy fallback ONLY when neither exact defs nor literal body refs matched
   if (!hasExactDef && references.length === 0 && byId.size < 8) {
-    for (const hit of store.searchTrigrams(query, { asOfTx: txId, pathPrefix, kind: input.kind, limit: 25 })) {
+    for (const hit of store.searchTrigrams(query, { asOfTx: txId, pathPrefix, kind, limit: 25 })) {
       add(hit.symbol, 4, "trigram", hit.ratio);
     }
   }
@@ -285,8 +374,6 @@ export function queryLocate(
   const queryTerms = tokenize(query);
   let candidates = [...byId.values()];
 
-  // When a body literal hit directly (e.g. error string or enum variant) with no exact symbol match,
-  // drop weak partial FTS matches that don't cover all query terms.
   if (!hasExactDef && references.length > 0 && queryTerms.length > 0) {
     const minCov = queryTerms.length === 1 ? 1 : Math.min(queryTerms.length, 3);
     candidates = candidates.filter((c) => c.tier <= 2 || termCoverage(c.sym, queryTerms) >= minCov);
@@ -312,12 +399,15 @@ export function queryLocate(
     topDefs.map((d) => d.sym.id),
     txId,
   );
-  const allNotes = store.listResolvedNotes({ pathPrefix, asOfTx: txId });
-  const notesByTarget = new Map<string, ResolvedNote[]>();
-  for (const n of allNotes) {
-    const list = notesByTarget.get(n.targetId) ?? [];
-    list.push(n);
-    notesByTarget.set(n.targetId, list);
+
+  let notesByTarget = opts.notesByTarget;
+  if (!notesByTarget) {
+    notesByTarget = new Map<string, ResolvedNote[]>();
+    for (const n of store.listResolvedNotes({ pathPrefix, asOfTx: txId })) {
+      const list = notesByTarget.get(n.targetId) ?? [];
+      list.push(n);
+      notesByTarget.set(n.targetId, list);
+    }
   }
 
   const definitions: LocatedDefinition[] = topDefs.map(({ sym, reason }) => {
@@ -334,11 +424,11 @@ export function queryLocate(
       matchReason: reason,
       incoming: counts.incoming,
       outgoing: counts.outgoing,
-      notes: notesByTarget.get(sym.id) ?? [],
+      notes: notesByTarget!.get(sym.id) ?? [],
     };
   });
 
-  return {
+  const out: LocateOutput = {
     txId,
     query,
     definitions,
@@ -346,4 +436,101 @@ export function queryLocate(
     references,
     totalReferences,
   };
+  if (referencesIncomplete) {
+    out.referencesIncomplete = true;
+    if (skippedStaleFiles > 0) out.skippedStaleFiles = skippedStaleFiles;
+    if (referencesNote) out.referencesNote = referencesNote;
+  }
+  return out;
+}
+
+export function queryLocate(
+  store: CodeMeshStore,
+  sync: SyncEngine,
+  projectRoot: string,
+  input: LocateInput,
+): LocateOutput {
+  const isPinned = input.asOfTx !== undefined;
+  const txId = isPinned ? input.asOfTx! : sync.ensureSynced();
+  const headTx = store.getHeadTx();
+  if (input.sessionId) store.touchSession(input.sessionId, txId);
+
+  const pathPrefix = input.path ? input.path.replace(/^(\.\/)+/, "").replace(/\/+$/, "") : undefined;
+  const limit = Math.max(1, Math.min(30, input.limit ?? 12));
+  const includeRefs = input.includeReferences ?? true;
+
+  // Normalize single `query` and/or batched `queries` (max 8)
+  const rawList: string[] = [];
+  if (input.queries && input.queries.length > 0) {
+    for (const q of input.queries) {
+      const trimmed = q.trim();
+      if (trimmed) rawList.push(trimmed);
+    }
+  }
+  if (input.query && input.query.trim()) {
+    const trimmed = input.query.trim();
+    if (!rawList.includes(trimmed)) rawList.unshift(trimmed);
+  }
+  const uniqueQueries = [...new Set(rawList)].slice(0, 8);
+
+  if (uniqueQueries.length === 0) {
+    return { txId, query: "", definitions: [], totalDefinitions: 0, references: [], totalReferences: 0 };
+  }
+
+  // Share snapshot file map, verification cache, and notes across batched queries
+  const snapshotFiles = includeRefs
+    ? new Map(store.getFiles(txId, pathPrefix).map((f) => [f.path, f]))
+    : undefined;
+  const verifiedCache = new Map<string, boolean>();
+  const notesByTarget = new Map<string, ResolvedNote[]>();
+  for (const n of store.listResolvedNotes({ pathPrefix, asOfTx: txId })) {
+    const list = notesByTarget.get(n.targetId) ?? [];
+    list.push(n);
+    notesByTarget.set(n.targetId, list);
+  }
+
+  if (uniqueQueries.length === 1) {
+    return runSingleLocate(store, projectRoot, txId, isPinned, headTx, uniqueQueries[0], {
+      pathPrefix,
+      kind: input.kind,
+      limit,
+      includeRefs,
+      snapshotFiles,
+      verifiedCache,
+      notesByTarget,
+    });
+  }
+
+  const perQueryLimit = Math.max(2, Math.min(limit, Math.ceil(limit / 2) + 2));
+  const batch = uniqueQueries.map((q) =>
+    runSingleLocate(store, projectRoot, txId, isPinned, headTx, q, {
+      pathPrefix,
+      kind: input.kind,
+      limit: perQueryLimit,
+      includeRefs,
+      snapshotFiles,
+      verifiedCache,
+      notesByTarget,
+    }),
+  );
+
+  const anyIncomplete = batch.some((b) => b.referencesIncomplete);
+  const maxSkipped = Math.max(0, ...batch.map((b) => b.skippedStaleFiles ?? 0));
+  const firstNote = batch.find((b) => b.referencesNote)?.referencesNote;
+
+  const out: LocateOutput = {
+    txId,
+    query: uniqueQueries.join(" | "),
+    definitions: batch.flatMap((b) => b.definitions),
+    totalDefinitions: batch.reduce((s, b) => s + b.totalDefinitions, 0),
+    references: batch.flatMap((b) => b.references),
+    totalReferences: batch.reduce((s, b) => s + b.totalReferences, 0),
+    batch,
+  };
+  if (anyIncomplete) {
+    out.referencesIncomplete = true;
+    if (maxSkipped > 0) out.skippedStaleFiles = maxSkipped;
+    if (firstNote) out.referencesNote = firstNote;
+  }
+  return out;
 }

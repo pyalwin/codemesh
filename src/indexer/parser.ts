@@ -665,6 +665,7 @@ function walkGo(
   calls: CasCall[],
 ): void {
   const callableStack: string[] = [];
+  const receiverVarStack: Array<string | null> = [];
 
   const visit = (node: SyntaxNode): void => {
     switch (node.type) {
@@ -754,8 +755,10 @@ function walkGo(
             exported: /^[A-Z]/.test(name),
           });
           callableStack.push(name);
+          receiverVarStack.push(null);
           const body = node.childForFieldName("body");
           if (body) visit(body);
+          receiverVarStack.pop();
           callableStack.pop();
           return;
         }
@@ -767,10 +770,13 @@ function walkGo(
         const recvNode = node.childForFieldName("receiver");
         if (nameNode) {
           let recvType = "";
+          let recvVar: string | null = null;
           if (recvNode) {
             const param = recvNode.namedChildren.find((c) => c.type === "parameter_declaration");
             const typeNode = param?.childForFieldName("type");
+            const varNode = param?.childForFieldName("name");
             if (typeNode) recvType = typeNode.text.replace(/^\*/, "").replace(/\[.*\]/, "");
+            if (varNode && varNode.text !== "_") recvVar = varNode.text;
           }
           const leaf = nameNode.text;
           const qn = recvType ? `${recvType}.${leaf}` : leaf;
@@ -789,8 +795,10 @@ function walkGo(
             exported: /^[A-Z]/.test(leaf),
           });
           callableStack.push(qn);
+          receiverVarStack.push(recvVar);
           const body = node.childForFieldName("body");
           if (body) visit(body);
+          receiverVarStack.pop();
           callableStack.pop();
           return;
         }
@@ -810,9 +818,12 @@ function walkGo(
           const op = fn.childForFieldName("operand");
           const field = fn.childForFieldName("field");
           if (field) {
+            const activeRecv = receiverVarStack[receiverVarStack.length - 1] ?? null;
+            const rawRecv = op?.type === "identifier" ? op.text : null;
+            const receiver = rawRecv && activeRecv && rawRecv === activeRecv ? "self" : rawRecv;
             calls.push({
               callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
-              receiver: op?.type === "identifier" ? op.text : null,
+              receiver,
               callee: field.text,
               lineNumber: node.startPosition.row + 1,
             });
@@ -1144,15 +1155,33 @@ function walkGeneric(
 
 // ─── Public Entry Point ─────────────────────────────────────────────
 
+/** Bump whenever parser extraction semantics change so CAS invalidates cleanly. */
+export const PARSER_VERSION = "v2.1";
+
+/**
+ * Deterministic CAS cache key incorporating parser version, grammar language,
+ * and raw file bytes. Prevents cross-language collisions (e.g. renaming
+ * `same.ts` -> `same.py` with identical bytes).
+ */
+export function computeCasKey(language: string, contentBytes: Buffer): string {
+  return createHash("sha256")
+    .update(PARSER_VERSION)
+    .update("\0")
+    .update(language)
+    .update("\0")
+    .update(contentBytes)
+    .digest("hex");
+}
+
 /**
  * Parse raw file bytes into immutable `CasFileFacts`.
- * Pure function of `(relPath, contentBytes)` — safe to cache forever by `fileHash`.
+ * Pure function of `(parserVersion, language, contentBytes)` — safe to cache forever by `fileHash`.
  */
 export function parseFileContent(relPath: string, contentBytes: Buffer, precomputedHash?: string): CasFileFacts | null {
   const config = getLanguageConfig(relPath);
   if (!config) return null;
 
-  const fileHash = precomputedHash ?? sha256(contentBytes);
+  const fileHash = precomputedHash ?? computeCasKey(config.name, contentBytes);
   const source = contentBytes.toString("utf-8");
   const lines = source.split("\n");
 
