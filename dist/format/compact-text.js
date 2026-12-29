@@ -175,6 +175,9 @@ export function formatGraph(out, maxBytes) {
         hints.push(`depth clamped ${out.clampedDepthFrom}->3`);
     if (out.overloadsSkipped)
         hints.push(`${out.overloadsSkipped} overload stub${out.overloadsSkipped === 1 ? "" : "s"} skipped`);
+    if (out.omittedTestHops) {
+        hints.push(`${out.omittedTestHops} test hop${out.omittedTestHops === 1 ? "" : "s"} omitted; includeTests=true to show`);
+    }
     const hintStr = hints.length > 0 ? ` [${hints.join("; ")}]` : "";
     const lines = [`[tx:${out.txId}] graph ${r.kind} ${r.name} (${r.path}${rootSpan})${hintStr}`];
     if (r.signature)
@@ -206,7 +209,12 @@ export function formatGraph(out, maxBytes) {
         }
     }
     if (out.incoming.length === 0 && out.outgoing.length === 0 && out.coChanges.length === 0) {
-        lines.push("  (no graph edges recorded for this target)");
+        if (out.omittedTestHops) {
+            lines.push(`  (0 production edges; ${out.omittedTestHops} test hop${out.omittedTestHops === 1 ? "" : "s"} omitted — pass includeTests=true to show)`);
+        }
+        else {
+            lines.push("  (no graph edges recorded for this target)");
+        }
     }
     return enforceBudget(lines, maxBytes);
 }

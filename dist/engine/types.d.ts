@@ -42,6 +42,8 @@ export interface CasCall {
     callerQualifiedName: string | null;
     /** Receiver identifier if method/attribute call (e.g. "self", "this", "db"). */
     receiver: string | null;
+    /** Locally inferred receiver type name from parameter annotations or constructors (e.g. "Context", "GlobBuilder"). */
+    receiverType?: string | null;
     /** Bare callee identifier (e.g. "get_default", "validate"). */
     callee: string;
     lineNumber: number;

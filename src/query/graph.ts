@@ -7,6 +7,7 @@
 import type { CodeMeshStore } from "../engine/mvcc.js";
 import type { SyncEngine } from "../engine/sync.js";
 import type { EdgeConfidence, EdgeType, ResolvedNote, SymbolKind, TxFile, TxSymbol } from "../engine/types.js";
+import { isTestPath } from "../indexer/call-binder.js";
 
 export interface GraphInput {
   /** File path, `file:<path>`, `symbol:<path>:<name>`, `<path>:<Symbol>`, or unique symbol name. */
@@ -14,6 +15,8 @@ export interface GraphInput {
   direction?: "out" | "in" | "both";
   depth?: number;
   edgeTypes?: EdgeType[];
+  /** Include test/spec/fixture files in graph hops. Defaults to false for production targets, true for test targets. */
+  includeTests?: boolean;
   asOfTx?: number;
   sessionId?: string;
   maxBytes?: number;
@@ -43,6 +46,8 @@ export interface GraphOutput {
   clampedDepthFrom?: number;
   /** Count of same-file overload/declaration stubs skipped when auto-selecting concrete implementation. */
   overloadsSkipped?: number;
+  /** Count of test-file hops omitted because includeTests was false on a production target. */
+  omittedTestHops?: number;
   root?: {
     id: string;
     path: string;
@@ -95,6 +100,7 @@ function resolveTarget(
   store: CodeMeshStore,
   rawTarget: string,
   txId: number,
+  preferProd = true,
 ):
   | { kind: "file"; file: TxFile }
   | { kind: "symbol"; sym: TxSymbol; overloadsSkipped?: number }
@@ -118,7 +124,18 @@ function resolveTarget(
     if (hits.length === 1) return { kind: "symbol", sym: hits[0] };
     const dis = disambiguateSameFileOverloads(hits);
     if (dis) return { kind: "symbol", sym: dis.sym, overloadsSkipped: dis.skipped };
-    return { kind: "ambiguous", candidates: hits };
+    if (preferProd) {
+      const prodHits = hits.filter((h) => !isTestPath(h.path));
+      if (prodHits.length === 1) return { kind: "symbol", sym: prodHits[0] };
+      if (prodHits.length > 1) {
+        const prodDis = disambiguateSameFileOverloads(prodHits);
+        if (prodDis) return { kind: "symbol", sym: prodDis.sym, overloadsSkipped: prodDis.skipped };
+      }
+    }
+    const sorted = [...hits].sort(
+      (a, b) => Number(isTestPath(a.path)) - Number(isTestPath(b.path)) || a.path.localeCompare(b.path) || a.lineStart - b.lineStart,
+    );
+    return { kind: "ambiguous", candidates: sorted };
   };
 
   // Exact file path?
@@ -156,7 +173,7 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
   const requestedDepth = input.depth ?? 2;
   const maxDepth = Math.max(1, Math.min(3, requestedDepth));
   const clampedDepthFrom = requestedDepth > 3 ? requestedDepth : undefined;
-  const resolved = resolveTarget(store, input.target, txId);
+  const resolved = resolveTarget(store, input.target, txId, input.includeTests !== true);
 
   if (resolved.kind === "not_found") {
     return { txId, status: "not_found", target: input.target, outgoing: [], incoming: [], coChanges: [] };
@@ -182,6 +199,7 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
 
   const rootId = resolved.kind === "file" ? `file:${resolved.file.path}` : resolved.sym.id;
   const rootPath = resolved.kind === "file" ? resolved.file.path : resolved.sym.path;
+  const includeTests = input.includeTests ?? isTestPath(rootPath);
   const allowedTypes: EdgeType[] =
     input.edgeTypes && input.edgeTypes.length > 0
       ? input.edgeTypes
@@ -210,6 +228,8 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
     };
   };
 
+  const omittedTestNodes = new Set<string>();
+
   const traverse = (dir: "out" | "in"): GraphHop[] => {
     const hops: GraphHop[] = [];
     const visited = new Set<string>([rootId]);
@@ -224,11 +244,22 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
             ? store.getEdges({ asOfTx: txId, fromId: curId, types: allowedTypes })
             : store.getEdges({ asOfTx: txId, toId: curId, types: allowedTypes });
 
-        // Prioritize `resolved` edges before `inferred`
-        edges.sort((a, b) => (a.confidence === b.confidence ? a.id.localeCompare(b.id) : a.confidence === "resolved" ? -1 : 1));
+        // Prioritize production neighbors before test neighbors, then `resolved` before `inferred`
+        edges.sort((a, b) => {
+          const aTest = isTestPath(dir === "out" ? a.toPath : a.fromPath) ? 1 : 0;
+          const bTest = isTestPath(dir === "out" ? b.toPath : b.fromPath) ? 1 : 0;
+          if (aTest !== bTest) return aTest - bTest;
+          if (a.confidence !== b.confidence) return a.confidence === "resolved" ? -1 : 1;
+          return a.id.localeCompare(b.id);
+        });
 
         for (const e of edges) {
           const neighborId = dir === "out" ? e.toId : e.fromId;
+          const neighborPath = dir === "out" ? e.toPath : e.fromPath;
+          if (!includeTests && isTestPath(neighborPath)) {
+            omittedTestNodes.add(`${dir}:${neighborId}`);
+            continue;
+          }
           if (visited.has(neighborId)) continue;
           const info = describeNode(neighborId);
           if (!info) continue;
@@ -283,6 +314,7 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
     target: input.target,
     ...(clampedDepthFrom !== undefined ? { clampedDepthFrom } : {}),
     ...(resolved.kind === "symbol" && resolved.overloadsSkipped ? { overloadsSkipped: resolved.overloadsSkipped } : {}),
+    ...(omittedTestNodes.size > 0 ? { omittedTestHops: omittedTestNodes.size } : {}),
     root:
       resolved.kind === "file"
         ? {

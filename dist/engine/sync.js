@@ -15,7 +15,7 @@ import ignore from "ignore";
 import { getLanguageConfig, getSupportedExtensions } from "../indexer/languages.js";
 import { computeCasKey, parseFileContent } from "../indexer/parser.js";
 import { ImportResolver } from "../indexer/import-resolver.js";
-import { languageFamilyForPath, materializeFileSymbols, resolveEdgesForFiles, } from "../indexer/call-binder.js";
+import { isTestPath, languageFamilyForPath, materializeFileSymbols, resolveEdgesForFiles, } from "../indexer/call-binder.js";
 import { analyzeGitHistory, getGitHead } from "../indexer/git-intel.js";
 import { computeLivePageRanks } from "../indexer/pagerank.js";
 class LazySqliteSymbolLookup {
@@ -31,9 +31,9 @@ class LazySqliteSymbolLookup {
     constructor(store) {
         this.store = store;
         this.stmtPath = store.db.prepare("SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE path = ? AND xmax IS NULL");
-        this.stmtName = store.db.prepare("SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE name = ? AND xmax IS NULL LIMIT 8");
-        this.stmtMethod = store.db.prepare("SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE leaf_name = ? AND kind = 'method' AND xmax IS NULL LIMIT 8");
-        this.stmtClass = store.db.prepare("SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE leaf_name = ? AND kind IN ('class', 'interface', 'struct') AND xmax IS NULL LIMIT 8");
+        this.stmtName = store.db.prepare("SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE name = ? AND xmax IS NULL LIMIT 24");
+        this.stmtMethod = store.db.prepare("SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE leaf_name = ? AND kind = 'method' AND xmax IS NULL LIMIT 24");
+        this.stmtClass = store.db.prepare("SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE leaf_name = ? AND kind IN ('class', 'interface', 'struct') AND xmax IS NULL LIMIT 24");
     }
     mapRow(r) {
         return { id: r.id, path: r.path, name: r.name, leafName: r.leaf_name, kind: r.kind };
@@ -47,10 +47,12 @@ class LazySqliteSymbolLookup {
         }
         return hit;
     }
-    pickUnique(rows, langFam) {
+    pickUnique(rows, langFam, excludeTests) {
         let match = null;
         for (const r of rows) {
             if (languageFamilyForPath(r.path) !== langFam)
+                continue;
+            if (excludeTests && isTestPath(r.path))
                 continue;
             if (match)
                 return null; // ambiguous within language family
@@ -58,30 +60,30 @@ class LazySqliteSymbolLookup {
         }
         return match;
     }
-    findUniqueByName(langFam, name) {
-        const k = `${langFam}:${name}`;
+    findUniqueByName(langFam, name, excludeTests = false) {
+        const k = `${langFam}:${excludeTests ? "p" : "a"}:${name}`;
         if (this.byNameCache.has(k))
             return this.byNameCache.get(k);
         const rows = this.stmtName.all(name);
-        const hit = this.pickUnique(rows, langFam);
+        const hit = this.pickUnique(rows, langFam, excludeTests);
         this.byNameCache.set(k, hit);
         return hit;
     }
-    findUniqueMethodByLeaf(langFam, leaf) {
-        const k = `${langFam}:${leaf}`;
+    findUniqueMethodByLeaf(langFam, leaf, excludeTests = false) {
+        const k = `${langFam}:${excludeTests ? "p" : "a"}:${leaf}`;
         if (this.byMethodCache.has(k))
             return this.byMethodCache.get(k);
         const rows = this.stmtMethod.all(leaf);
-        const hit = this.pickUnique(rows, langFam);
+        const hit = this.pickUnique(rows, langFam, excludeTests);
         this.byMethodCache.set(k, hit);
         return hit;
     }
-    findUniqueClassByName(langFam, leaf) {
-        const k = `${langFam}:${leaf}`;
+    findUniqueClassByName(langFam, leaf, excludeTests = false) {
+        const k = `${langFam}:${excludeTests ? "p" : "a"}:${leaf}`;
         if (this.byClassCache.has(k))
             return this.byClassCache.get(k);
         const rows = this.stmtClass.all(leaf);
-        const hit = this.pickUnique(rows, langFam);
+        const hit = this.pickUnique(rows, langFam, excludeTests);
         this.byClassCache.set(k, hit);
         return hit;
     }

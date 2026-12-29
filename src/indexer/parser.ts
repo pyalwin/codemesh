@@ -53,6 +53,89 @@ function sha256(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
+const PRIMITIVE_TYPES = new Set([
+  "string", "number", "boolean", "any", "unknown", "void", "never", "null", "undefined", "object",
+  "symbol", "bigint", "Array", "Record", "Map", "Set", "Promise", "Partial", "Required", "Readonly",
+  "Pick", "Omit", "ReturnType", "Parameters", "Function", "Error", "RegExp", "Date", "URL",
+  "str", "int", "float", "bool", "bytes", "bytearray", "list", "dict", "set", "tuple", "frozenset",
+  "Any", "None", "Optional", "Union", "Callable", "Iterable", "Iterator", "Sequence", "Mapping",
+  "Type", "type", "Self", "Literal", "Final", "ClassVar", "Annotated",
+  "error", "byte", "rune", "uint", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64",
+  "float32", "float64", "uintptr", "interface", "chan", "map", "func", "struct",
+  "usize", "isize", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64", "char",
+  "String", "Vec", "Option", "Result", "Box", "Rc", "Arc", "RefCell", "Cell", "Mutex", "HashMap", "HashSet",
+  "BTreeMap", "BTreeSet", "Cow", "Path", "PathBuf", "OsStr", "OsString",
+]);
+
+/**
+ * Extract a bare user-defined type name from a TS/Python/Go/Rust type annotation
+ * (e.g. `*Context`, `&mut GlobBuilder`, `FieldInfo | None`, `Optional[ConfigWrapper]`, `mod.Router<T>`).
+ */
+function extractBareTypeName(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let t = raw.trim();
+  if (!t) return null;
+  // Unwrap Optional[X] / type[X] / Box<X> / Arc<X> / Option<X>
+  const wrapper = t.match(/^(?:Optional|Option|Box|Arc|Rc|RefCell|Mutex|Readonly)\s*[<[]([^<>\[\]]+)[>\]]$/);
+  if (wrapper) t = wrapper[1].trim();
+  // Split unions (e.g. `FieldInfo | None`, `Context | undefined`) and pick first non-nullish branch
+  if (t.includes("|")) {
+    const branch = t
+      .split("|")
+      .map((b) => b.trim())
+      .find((b) => b && b !== "None" && b !== "null" && b !== "undefined");
+    if (!branch) return null;
+    t = branch;
+  }
+  // Strip leading pointers/refs/lifetimes/slices (`*`, `&mut `, `&'a `, `[]`, `readonly `)
+  t = t
+    .replace(/^readonly\s+/, "")
+    .replace(/^&(?:'[a-zA-Z_]\w*\s+)?(?:mut\s+)?/, "")
+    .replace(/^\*+/, "")
+    .replace(/^\[\]/, "")
+    .trim();
+  // Strip generic args `<...>` or `[...]`
+  t = t.replace(/[<\[].*$/, "").trim();
+  // Take trailing identifier after `.` or `::`
+  if (t.includes("::")) t = t.split("::").pop()!.trim();
+  if (t.includes(".")) t = t.split(".").pop()!.trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(t)) return null;
+  if (PRIMITIVE_TYPES.has(t)) return null;
+  return t;
+}
+
+function isPascalTypeName(name: string): boolean {
+  return /^[A-Z][A-Za-z0-9_]*$/.test(name) && !/^[A-Z0-9_]+$/.test(name) && !PRIMITIVE_TYPES.has(name);
+}
+
+class TypeScopeStack {
+  private readonly frames: Array<Map<string, string>> = [new Map()];
+
+  push(): void {
+    this.frames.push(new Map());
+  }
+
+  pop(): void {
+    if (this.frames.length > 1) this.frames.pop();
+  }
+
+  bind(varName: string | null | undefined, rawType: string | null | undefined): void {
+    if (!varName || varName === "_" || varName === "self" || varName === "this" || varName === "cls") return;
+    const bare = extractBareTypeName(rawType);
+    if (!bare) return;
+    this.frames[this.frames.length - 1].set(varName, bare);
+  }
+
+  lookup(varName: string | null | undefined): string | null {
+    if (!varName) return null;
+    for (let i = this.frames.length - 1; i >= 0; i--) {
+      const hit = this.frames[i].get(varName);
+      if (hit) return hit;
+    }
+    return null;
+  }
+}
+
 function extractSignature(node: SyntaxNode, lines: string[]): string {
   const start = node.startPosition.row;
   const end = Math.min(node.endPosition.row, start + 3);
@@ -175,6 +258,43 @@ function walkTS(
 ): void {
   const scopeStack: string[] = [];
   const callableStack: string[] = [];
+  const typeEnv = new TypeScopeStack();
+
+  const bindTsParams = (fnNode: SyntaxNode): void => {
+    const params = fnNode.childForFieldName("parameters");
+    if (!params) return;
+    for (let i = 0; i < params.namedChildCount; i++) {
+      const p = params.namedChild(i);
+      if (!p) continue;
+      if (p.type === "required_parameter" || p.type === "optional_parameter") {
+        const pat = p.childForFieldName("pattern");
+        const typeAnn = p.childForFieldName("type");
+        if (pat?.type === "identifier" && typeAnn) {
+          typeEnv.bind(pat.text, typeAnn.text.replace(/^:\s*/, ""));
+        }
+      }
+    }
+  };
+
+  const inferTsExprType = (expr: SyntaxNode | null): string | null => {
+    if (!expr) return null;
+    if (expr.type === "new_expression") {
+      const ctor = expr.childForFieldName("constructor");
+      if (ctor?.type === "identifier") return ctor.text;
+      if (ctor?.type === "member_expression") return ctor.childForFieldName("property")?.text ?? null;
+    }
+    if (expr.type === "as_expression") {
+      return expr.namedChild(1)?.text ?? null;
+    }
+    if (expr.type === "call_expression") {
+      const fn = expr.childForFieldName("function");
+      if (fn?.type === "member_expression") {
+        const obj = fn.childForFieldName("object");
+        if (obj?.type === "identifier" && isPascalTypeName(obj.text)) return obj.text;
+      }
+    }
+    return null;
+  };
 
   const pushSym = (
     node: SyntaxNode,
@@ -349,8 +469,11 @@ function walkTS(
         if (nameNode) {
           const qn = pushSym(node, nameNode.text, "function", exportedCtx, docTarget ?? node);
           callableStack.push(qn);
+          typeEnv.push();
+          bindTsParams(node);
           const body = node.childForFieldName("body");
           if (body) visit(body, false);
+          typeEnv.pop();
           callableStack.pop();
           return;
         }
@@ -362,10 +485,34 @@ function walkTS(
         if (nameNode) {
           const qn = pushSym(node, nameNode.text, "method", exportedCtx, node);
           callableStack.push(qn);
+          typeEnv.push();
+          bindTsParams(node);
           const body = node.childForFieldName("body");
           if (body) visit(body, false);
+          typeEnv.pop();
           callableStack.pop();
           return;
+        }
+        break;
+      }
+
+      case "arrow_function":
+      case "function_expression": {
+        typeEnv.push();
+        bindTsParams(node);
+        const body = node.childForFieldName("body");
+        if (body) visit(body, false);
+        typeEnv.pop();
+        return;
+      }
+
+      case "variable_declarator": {
+        const nameNode = node.childForFieldName("name");
+        const typeAnn = node.childForFieldName("type");
+        const val = node.childForFieldName("value");
+        if (nameNode?.type === "identifier") {
+          if (typeAnn) typeEnv.bind(nameNode.text, typeAnn.text.replace(/^:\s*/, ""));
+          else typeEnv.bind(nameNode.text, inferTsExprType(val));
         }
         break;
       }
@@ -377,8 +524,11 @@ function walkTS(
             const decl = node.namedChild(i);
             if (!decl || decl.type !== "variable_declarator") continue;
             const nameNode = decl.childForFieldName("name");
+            const typeAnn = decl.childForFieldName("type");
             const val = decl.childForFieldName("value");
             if (!nameNode || nameNode.type !== "identifier") continue;
+            if (typeAnn) typeEnv.bind(nameNode.text, typeAnn.text.replace(/^:\s*/, ""));
+            else typeEnv.bind(nameNode.text, inferTsExprType(val));
             const isFn = val?.type === "arrow_function" || val?.type === "function_expression";
             if (isFn || exportedCtx) {
               const qn = pushSym(decl, nameNode.text, isFn ? "function" : "const", exportedCtx, docTarget ?? node);
@@ -414,9 +564,11 @@ function walkTS(
             const prop = fn.childForFieldName("property");
             if (prop) {
               const rec = obj?.type === "this" ? "this" : obj?.type === "identifier" ? obj.text : null;
+              const recType = rec && rec !== "this" ? typeEnv.lookup(rec) : null;
               calls.push({
                 callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                 receiver: rec,
+                ...(recType ? { receiverType: recType } : {}),
                 callee: prop.text,
                 lineNumber: node.startPosition.row + 1,
               });
@@ -448,6 +600,40 @@ function walkPython(
 ): void {
   const scopeStack: string[] = [];
   const callableStack: string[] = [];
+  const typeEnv = new TypeScopeStack();
+
+  const bindPyParams = (fnNode: SyntaxNode): void => {
+    const params = fnNode.childForFieldName("parameters");
+    if (!params) return;
+    for (let i = 0; i < params.namedChildCount; i++) {
+      const p = params.namedChild(i);
+      if (!p) continue;
+      if (p.type === "typed_parameter") {
+        const nameNode = p.namedChildren.find((c) => c.type === "identifier");
+        const typeNode = p.childForFieldName("type");
+        if (nameNode && typeNode) typeEnv.bind(nameNode.text, typeNode.text);
+      } else if (p.type === "typed_default_parameter") {
+        const nameNode = p.childForFieldName("name");
+        const typeNode = p.childForFieldName("type");
+        if (nameNode?.type === "identifier" && typeNode) typeEnv.bind(nameNode.text, typeNode.text);
+      }
+    }
+  };
+
+  const inferPyExprType = (expr: SyntaxNode | null): string | null => {
+    if (!expr || expr.type !== "call") return null;
+    const fn = expr.childForFieldName("function");
+    if (!fn) return null;
+    if (fn.type === "identifier" && isPascalTypeName(fn.text)) return fn.text;
+    if (fn.type === "attribute") {
+      const obj = fn.childForFieldName("object");
+      const attr = fn.childForFieldName("attribute");
+      // e.g. `ConfigWrapper.for_model(...)` or `mod.FieldInfo(...)`
+      if (attr && isPascalTypeName(attr.text)) return attr.text;
+      if (obj?.type === "identifier" && isPascalTypeName(obj.text)) return obj.text;
+    }
+    return null;
+  };
 
   const visit = (node: SyntaxNode, outerNode?: SyntaxNode): void => {
     switch (node.type) {
@@ -605,14 +791,28 @@ function walkPython(
           });
 
           callableStack.push(qualifiedName);
+          typeEnv.push();
+          bindPyParams(node);
           if (body) {
             for (let i = 0; i < body.namedChildCount; i++) {
               const c = body.namedChild(i);
               if (c) visit(c);
             }
           }
+          typeEnv.pop();
           callableStack.pop();
           return;
+        }
+        break;
+      }
+
+      case "assignment": {
+        const left = node.childForFieldName("left");
+        const typeNode = node.childForFieldName("type");
+        const right = node.childForFieldName("right");
+        if (left?.type === "identifier") {
+          if (typeNode) typeEnv.bind(left.text, typeNode.text);
+          else typeEnv.bind(left.text, inferPyExprType(right));
         }
         break;
       }
@@ -632,9 +832,14 @@ function walkPython(
             const attr = fn.childForFieldName("attribute");
             if (attr) {
               const rec = obj?.type === "identifier" ? obj.text : null;
+              const recType =
+                rec && rec !== "self" && rec !== "cls"
+                  ? (typeEnv.lookup(rec) ?? (isPascalTypeName(rec) ? rec : null))
+                  : null;
               calls.push({
                 callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                 receiver: rec,
+                ...(recType ? { receiverType: recType } : {}),
                 callee: attr.text,
                 lineNumber: node.startPosition.row + 1,
               });
@@ -666,6 +871,42 @@ function walkGo(
 ): void {
   const callableStack: string[] = [];
   const receiverVarStack: Array<string | null> = [];
+  const typeEnv = new TypeScopeStack();
+
+  const bindGoParams = (fnNode: SyntaxNode): void => {
+    const params = fnNode.childForFieldName("parameters");
+    if (!params) return;
+    for (let i = 0; i < params.namedChildCount; i++) {
+      const p = params.namedChild(i);
+      if (!p || p.type !== "parameter_declaration") continue;
+      const typeNode = p.childForFieldName("type");
+      if (!typeNode) continue;
+      for (let j = 0; j < p.namedChildCount; j++) {
+        const ch = p.namedChild(j);
+        if (ch && ch.type === "identifier" && ch !== typeNode) {
+          typeEnv.bind(ch.text, typeNode.text);
+        }
+      }
+    }
+  };
+
+  const inferGoExprType = (expr: SyntaxNode | null): string | null => {
+    if (!expr) return null;
+    if (expr.type === "unary_expression") {
+      return inferGoExprType(expr.childForFieldName("operand"));
+    }
+    if (expr.type === "composite_literal") {
+      return expr.childForFieldName("type")?.text ?? null;
+    }
+    if (expr.type === "call_expression") {
+      const fn = expr.childForFieldName("function");
+      const fnName = fn?.type === "identifier" ? fn.text : fn?.type === "selector_expression" ? fn.childForFieldName("field")?.text : null;
+      if (fnName && fnName.startsWith("New") && fnName.length > 3 && isPascalTypeName(fnName.slice(3))) {
+        return fnName.slice(3);
+      }
+    }
+    return null;
+  };
 
   const visit = (node: SyntaxNode): void => {
     switch (node.type) {
@@ -756,8 +997,11 @@ function walkGo(
           });
           callableStack.push(name);
           receiverVarStack.push(null);
+          typeEnv.push();
+          bindGoParams(node);
           const body = node.childForFieldName("body");
           if (body) visit(body);
+          typeEnv.pop();
           receiverVarStack.pop();
           callableStack.pop();
           return;
@@ -796,11 +1040,36 @@ function walkGo(
           });
           callableStack.push(qn);
           receiverVarStack.push(recvVar);
+          typeEnv.push();
+          bindGoParams(node);
           const body = node.childForFieldName("body");
           if (body) visit(body);
+          typeEnv.pop();
           receiverVarStack.pop();
           callableStack.pop();
           return;
+        }
+        break;
+      }
+
+      case "short_var_declaration": {
+        const left = node.childForFieldName("left");
+        const right = node.childForFieldName("right");
+        if (left && right && left.namedChildCount === 1 && right.namedChildCount === 1) {
+          const id = left.namedChild(0);
+          const val = right.namedChild(0);
+          if (id?.type === "identifier") typeEnv.bind(id.text, inferGoExprType(val));
+        }
+        break;
+      }
+
+      case "var_spec": {
+        const nameNode = node.childForFieldName("name");
+        const typeNode = node.childForFieldName("type");
+        const val = node.childForFieldName("value");
+        if (nameNode?.type === "identifier") {
+          if (typeNode) typeEnv.bind(nameNode.text, typeNode.text);
+          else if (val) typeEnv.bind(nameNode.text, inferGoExprType(val.namedChild(0) ?? val));
         }
         break;
       }
@@ -821,9 +1090,11 @@ function walkGo(
             const activeRecv = receiverVarStack[receiverVarStack.length - 1] ?? null;
             const rawRecv = op?.type === "identifier" ? op.text : null;
             const receiver = rawRecv && activeRecv && rawRecv === activeRecv ? "self" : rawRecv;
+            const recType = receiver && receiver !== "self" ? typeEnv.lookup(receiver) : null;
             calls.push({
               callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
               receiver,
+              ...(recType ? { receiverType: recType } : {}),
               callee: field.text,
               lineNumber: node.startPosition.row + 1,
             });
@@ -854,6 +1125,39 @@ function walkRust(
 ): void {
   const scopeStack: string[] = [];
   const callableStack: string[] = [];
+  const typeEnv = new TypeScopeStack();
+
+  const bindRustParams = (fnNode: SyntaxNode): void => {
+    const params = fnNode.childForFieldName("parameters");
+    if (!params) return;
+    for (let i = 0; i < params.namedChildCount; i++) {
+      const p = params.namedChild(i);
+      if (!p || p.type !== "parameter") continue;
+      const pat = p.childForFieldName("pattern");
+      const typeNode = p.childForFieldName("type");
+      const varName = pat?.type === "identifier" ? pat.text : pat?.type === "mutable_specifier" ? null : pat?.namedChildren.find((c) => c.type === "identifier")?.text;
+      if (varName && typeNode) typeEnv.bind(varName, typeNode.text);
+    }
+  };
+
+  const inferRustExprType = (expr: SyntaxNode | null): string | null => {
+    if (!expr) return null;
+    if (expr.type === "struct_expression") {
+      return expr.childForFieldName("name")?.text ?? null;
+    }
+    if (expr.type === "call_expression") {
+      const fn = expr.childForFieldName("function");
+      if (fn?.type === "scoped_identifier") {
+        const parts = fn.text.split("::");
+        if (parts.length >= 2) {
+          const maybeType = parts[parts.length - 2];
+          if (maybeType === "Self") return scopeStack[scopeStack.length - 1] ?? null;
+          if (isPascalTypeName(maybeType)) return maybeType;
+        }
+      }
+    }
+    return null;
+  };
 
   const isPub = (node: SyntaxNode): boolean =>
     node.namedChildren.some((c) => c.type === "visibility_modifier");
@@ -974,10 +1278,25 @@ function walkRust(
           const body = node.childForFieldName("body");
           if (body) {
             callableStack.push(qn);
+            typeEnv.push();
+            bindRustParams(node);
             visit(body);
+            typeEnv.pop();
             callableStack.pop();
           }
           return;
+        }
+        break;
+      }
+
+      case "let_declaration": {
+        const pat = node.childForFieldName("pattern");
+        const typeNode = node.childForFieldName("type");
+        const val = node.childForFieldName("value");
+        const varName = pat?.type === "identifier" ? pat.text : pat?.namedChildren.find((c) => c.type === "identifier")?.text;
+        if (varName) {
+          if (typeNode) typeEnv.bind(varName, typeNode.text);
+          else typeEnv.bind(varName, inferRustExprType(val));
         }
         break;
       }
@@ -995,9 +1314,12 @@ function walkRust(
           const val = fn.childForFieldName("value");
           const field = fn.childForFieldName("field");
           if (field) {
+            const rec = val?.type === "self" ? "self" : val?.type === "identifier" ? val.text : null;
+            const recType = rec && rec !== "self" ? typeEnv.lookup(rec) : null;
             calls.push({
               callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
-              receiver: val?.type === "self" ? "self" : val?.type === "identifier" ? val.text : null,
+              receiver: rec,
+              ...(recType ? { receiverType: recType } : {}),
               callee: field.text,
               lineNumber: node.startPosition.row + 1,
             });
@@ -1005,10 +1327,18 @@ function walkRust(
         } else if (fn?.type === "scoped_identifier") {
           const parts = fn.text.split("::");
           const callee = parts.pop()!;
-          const receiver = parts.pop() ?? null;
+          const rawRec = parts.pop() ?? null;
+          const receiver = rawRec === "Self" ? "self" : rawRec;
+          const recType =
+            rawRec === "Self"
+              ? (scopeStack[scopeStack.length - 1] ?? null)
+              : rawRec && isPascalTypeName(rawRec)
+                ? rawRec
+                : null;
           calls.push({
             callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
             receiver,
+            ...(recType ? { receiverType: recType } : {}),
             callee,
             lineNumber: node.startPosition.row + 1,
           });
@@ -1156,7 +1486,7 @@ function walkGeneric(
 // ─── Public Entry Point ─────────────────────────────────────────────
 
 /** Bump whenever parser extraction semantics change so CAS invalidates cleanly. */
-export const PARSER_VERSION = "v2.1";
+export const PARSER_VERSION = "v2.2";
 
 /**
  * Deterministic CAS cache key incorporating parser version, grammar language,

@@ -44,7 +44,7 @@ Usage:
                                                         Unified symbol + FTS + trigram + body-text locator (supports batching)
   codemesh outline <target...> [--since-tx N] [--as-of-tx N] [--session ID] [--max-bytes N] [--json]
                                                         Lossless AST skeleton for 1-8 files or classes
-  codemesh graph <target> [--direction out|in|both] [--depth N] [--edge TYPE]... [--as-of-tx N] [--json]
+  codemesh graph <target> [--direction out|in|both] [--depth N] [--edge TYPE]... [--include-tests] [--as-of-tx N] [--json]
                                                         Multi-hop callers, callees, imports, extends, co-changes
   codemesh tx status [--session ID] [--json]            Show MVCC HEAD, sessions, and tx log
   codemesh tx diff [--since-tx N] [--to-tx N] [--path P] [--no-body] [--session ID] [--json]
@@ -70,7 +70,7 @@ interface ParsedArgs {
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string[]>();
-  const booleanFlags = new Set(["json", "force", "no-refs", "no-body", "help", "version", "v", "h"]);
+  const booleanFlags = new Set(["json", "force", "no-refs", "no-body", "include-tests", "help", "version", "v", "h"]);
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
@@ -289,6 +289,7 @@ function main(): void {
           direction: (getStr(flags, "direction") as "out" | "in" | "both" | undefined) ?? "both",
           depth: getInt(flags, "depth"),
           edgeTypes,
+          ...(flags.has("include-tests") ? { includeTests: true } : {}),
           asOfTx: getInt(flags, "as-of-tx"),
           sessionId: getStr(flags, "session"),
           maxBytes,

@@ -83,12 +83,13 @@ export function createServer(engine: CodeMeshEngine): McpServer {
   // 4. Multi-hop relational dependency & call flow (clamps depth > 3 instead of erroring)
   server.tool(
     "codemesh_graph",
-    "Callers, callees, imports, extends, and co-changes around a file or symbol (depth clamped to max 3; skips overload stubs).",
+    "Callers, callees, imports, extends, and co-changes around a file or symbol (depth clamped to max 3; production-first, skips overload stubs).",
     {
       target: z.string().min(1),
       direction: z.enum(["out", "in", "both"]).optional(),
       depth: z.number().int().min(1).optional(),
       edgeTypes: z.array(z.enum(["imports", "extends", "calls", "co_changes"])).optional(),
+      includeTests: z.boolean().optional(),
       asOfTx: z.number().int().min(1).optional(),
       sessionId: z.string().optional(),
       maxBytes: z.number().int().min(512).max(131072).optional(),

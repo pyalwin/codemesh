@@ -26,21 +26,26 @@ export interface SymbolStub {
 }
 export interface SymbolLookup {
     getByPath(path: string): SymbolStub[];
-    findUniqueByName(langFam: string, name: string): SymbolStub | null;
-    findUniqueMethodByLeaf(langFam: string, leaf: string): SymbolStub | null;
-    findUniqueClassByName(langFam: string, leaf: string): SymbolStub | null;
+    findUniqueByName(langFam: string, name: string, excludeTests?: boolean): SymbolStub | null;
+    findUniqueMethodByLeaf(langFam: string, leaf: string, excludeTests?: boolean): SymbolStub | null;
+    findUniqueClassByName(langFam: string, leaf: string, excludeTests?: boolean): SymbolStub | null;
 }
+/** Identify test/spec files across TS/JS, Python, Go, Rust, Java, and C/C++. */
+export declare function isTestPath(path: string): boolean;
 export declare function languageFamilyForPath(path: string): string;
 export declare class InMemorySymbolLookup implements SymbolLookup {
     private readonly byPath;
     private readonly globalByLangAndName;
     private readonly globalMethodsByLangAndLeaf;
     private readonly globalClassesByLangAndName;
+    private readonly prodByLangAndName;
+    private readonly prodMethodsByLangAndLeaf;
+    private readonly prodClassesByLangAndName;
     constructor(allSymbolsByPath: Map<string, SymbolStub[]>);
     getByPath(path: string): SymbolStub[];
-    findUniqueByName(langFam: string, name: string): SymbolStub | null;
-    findUniqueMethodByLeaf(langFam: string, leaf: string): SymbolStub | null;
-    findUniqueClassByName(langFam: string, leaf: string): SymbolStub | null;
+    findUniqueByName(langFam: string, name: string, excludeTests?: boolean): SymbolStub | null;
+    findUniqueMethodByLeaf(langFam: string, leaf: string, excludeTests?: boolean): SymbolStub | null;
+    findUniqueClassByName(langFam: string, leaf: string, excludeTests?: boolean): SymbolStub | null;
 }
 export interface UnresolvedImportRecord {
     fromPath: string;

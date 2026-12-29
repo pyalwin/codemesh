@@ -73,9 +73,19 @@ export interface SymbolStub {
 
 export interface SymbolLookup {
   getByPath(path: string): SymbolStub[];
-  findUniqueByName(langFam: string, name: string): SymbolStub | null;
-  findUniqueMethodByLeaf(langFam: string, leaf: string): SymbolStub | null;
-  findUniqueClassByName(langFam: string, leaf: string): SymbolStub | null;
+  findUniqueByName(langFam: string, name: string, excludeTests?: boolean): SymbolStub | null;
+  findUniqueMethodByLeaf(langFam: string, leaf: string, excludeTests?: boolean): SymbolStub | null;
+  findUniqueClassByName(langFam: string, leaf: string, excludeTests?: boolean): SymbolStub | null;
+}
+
+/** Identify test/spec files across TS/JS, Python, Go, Rust, Java, and C/C++. */
+export function isTestPath(path: string): boolean {
+  const norm = path.replace(/\\/g, "/");
+  if (/(^|\/)(tests?|__tests__|specs?|fixtures?|testdata|benchmarks?)\//i.test(norm)) return true;
+  if (/(_test\.go|\.test\.[jt]sx?|\.spec\.[jt]sx?|_test\.rs|_test\.py)$/i.test(norm)) return true;
+  const base = norm.slice(norm.lastIndexOf("/") + 1);
+  if (/^test_.*\.py$/i.test(base) || /^Test[A-Z].*\.java$/.test(base)) return true;
+  return false;
 }
 
 export function languageFamilyForPath(path: string): string {
@@ -95,24 +105,34 @@ export class InMemorySymbolLookup implements SymbolLookup {
   private readonly globalByLangAndName = new Map<string, SymbolStub | "AMBIGUOUS">();
   private readonly globalMethodsByLangAndLeaf = new Map<string, SymbolStub | "AMBIGUOUS">();
   private readonly globalClassesByLangAndName = new Map<string, SymbolStub | "AMBIGUOUS">();
+  private readonly prodByLangAndName = new Map<string, SymbolStub | "AMBIGUOUS">();
+  private readonly prodMethodsByLangAndLeaf = new Map<string, SymbolStub | "AMBIGUOUS">();
+  private readonly prodClassesByLangAndName = new Map<string, SymbolStub | "AMBIGUOUS">();
 
   constructor(allSymbolsByPath: Map<string, SymbolStub[]>) {
     this.byPath = allSymbolsByPath;
+    const record = (map: Map<string, SymbolStub | "AMBIGUOUS">, key: string, sym: SymbolStub): void => {
+      const prev = map.get(key);
+      map.set(key, prev === undefined ? sym : "AMBIGUOUS");
+    };
+
     for (const [path, syms] of allSymbolsByPath) {
       const fam = languageFamilyForPath(path);
+      const isTest = isTestPath(path);
       for (const s of syms) {
         const k1 = `${fam}:${s.name}`;
-        const prev = this.globalByLangAndName.get(k1);
-        this.globalByLangAndName.set(k1, prev === undefined ? s : "AMBIGUOUS");
+        record(this.globalByLangAndName, k1, s);
+        if (!isTest) record(this.prodByLangAndName, k1, s);
+
         if (s.kind === "method") {
           const km = `${fam}:${s.leafName}`;
-          const prevM = this.globalMethodsByLangAndLeaf.get(km);
-          this.globalMethodsByLangAndLeaf.set(km, prevM === undefined ? s : "AMBIGUOUS");
+          record(this.globalMethodsByLangAndLeaf, km, s);
+          if (!isTest) record(this.prodMethodsByLangAndLeaf, km, s);
         }
         if (s.kind === "class" || s.kind === "interface" || s.kind === "struct") {
           const kc = `${fam}:${s.leafName}`;
-          const prevCls = this.globalClassesByLangAndName.get(kc);
-          this.globalClassesByLangAndName.set(kc, prevCls === undefined ? s : "AMBIGUOUS");
+          record(this.globalClassesByLangAndName, kc, s);
+          if (!isTest) record(this.prodClassesByLangAndName, kc, s);
         }
       }
     }
@@ -122,18 +142,21 @@ export class InMemorySymbolLookup implements SymbolLookup {
     return this.byPath.get(path) ?? [];
   }
 
-  findUniqueByName(langFam: string, name: string): SymbolStub | null {
-    const g = this.globalByLangAndName.get(`${langFam}:${name}`);
+  findUniqueByName(langFam: string, name: string, excludeTests = false): SymbolStub | null {
+    const map = excludeTests ? this.prodByLangAndName : this.globalByLangAndName;
+    const g = map.get(`${langFam}:${name}`);
     return g && g !== "AMBIGUOUS" ? g : null;
   }
 
-  findUniqueMethodByLeaf(langFam: string, leaf: string): SymbolStub | null {
-    const g = this.globalMethodsByLangAndLeaf.get(`${langFam}:${leaf}`);
+  findUniqueMethodByLeaf(langFam: string, leaf: string, excludeTests = false): SymbolStub | null {
+    const map = excludeTests ? this.prodMethodsByLangAndLeaf : this.globalMethodsByLangAndLeaf;
+    const g = map.get(`${langFam}:${leaf}`);
     return g && g !== "AMBIGUOUS" ? g : null;
   }
 
-  findUniqueClassByName(langFam: string, leaf: string): SymbolStub | null {
-    const g = this.globalClassesByLangAndName.get(`${langFam}:${leaf}`);
+  findUniqueClassByName(langFam: string, leaf: string, excludeTests = false): SymbolStub | null {
+    const map = excludeTests ? this.prodClassesByLangAndName : this.globalClassesByLangAndName;
+    const g = map.get(`${langFam}:${leaf}`);
     return g && g !== "AMBIGUOUS" ? g : null;
   }
 }
@@ -298,10 +321,10 @@ export function resolveEdgesForFiles(
         }
       }
 
-      // 4. Unique global class/interface within same language family
+      // 4. Unique global class/interface within same language family (ignoring test mocks for prod files)
       if (!target) {
         const fam = languageFamilyForPath(unit.path);
-        const g = lookup.findUniqueClassByName(fam, ex.baseName);
+        const g = lookup.findUniqueClassByName(fam, ex.baseName, !isTestPath(unit.path));
         if (g && g.id !== childSym.id) {
           target = g;
           confidence = "inferred";
@@ -326,9 +349,10 @@ export function resolveEdgesForFiles(
     }
   }
 
-  // Pass 2: Import-aware & receiver-aware call resolution
+  // Pass 2: Import-aware, type-aware, and receiver-aware call resolution
   for (const unit of targetFiles) {
     const unitFam = languageFamilyForPath(unit.path);
+    const excludeTests = !isTestPath(unit.path);
     const fileSyms = lookup.getByPath(unit.path);
     const localByName = new Map(fileSyms.map((s) => [s.name, s]));
     const localByLeaf = new Map<string, SymbolStub>();
@@ -338,6 +362,56 @@ export function resolveEdgesForFiles(
 
     const impFiles = importedFilesByPath.get(unit.path) ?? new Set<string>();
     const bindings = importBindingsByPath.get(unit.path) ?? new Map<string, { targetPath: string; imported: string }>();
+
+    const goDir = unitFam === "go" ? (unit.path.lastIndexOf("/") === -1 ? "." : unit.path.slice(0, unit.path.lastIndexOf("/"))) : null;
+    const goSiblings = goDir ? (goFilesByDir.get(goDir) ?? []).filter((p) => p !== unit.path && (!excludeTests || !isTestPath(p))) : [];
+
+    const findMethodOnType = (typeName: string, methodName: string): { hit: SymbolStub; conf: EdgeConfidence } | undefined => {
+      // 1. Same file
+      const localMethod = localByName.get(`${typeName}.${methodName}`);
+      if (localMethod) return { hit: localMethod, conf: "resolved" };
+
+      // 2. Same-package Go sibling files
+      if (goSiblings.length > 0) {
+        for (const sib of goSiblings) {
+          const sibHit = lookup.getByPath(sib).find((s) => s.name === `${typeName}.${methodName}`);
+          if (sibHit) return { hit: sibHit, conf: "resolved" };
+        }
+      }
+
+      // 3. Explicit import binding for the type name
+      const bound = bindings.get(typeName);
+      if (bound) {
+        const targetSyms = lookup.getByPath(bound.targetPath);
+        const h =
+          targetSyms.find((s) => s.name === `${bound.imported}.${methodName}`) ??
+          targetSyms.find((s) => s.name === `${typeName}.${methodName}`);
+        if (h) return { hit: h, conf: "resolved" };
+      }
+
+      // 4. Any imported file defining `${typeName}.${methodName}`
+      for (const impPath of impFiles) {
+        const h = lookup.getByPath(impPath).find((s) => s.name === `${typeName}.${methodName}`);
+        if (h) return { hit: h, conf: "resolved" };
+      }
+
+      // 5. Unique class/struct in same language family (excluding test mocks for prod callers)
+      const cls = lookup.findUniqueClassByName(unitFam, typeName, excludeTests);
+      if (cls) {
+        const h = lookup.getByPath(cls.path).find((s) => s.name === `${cls.name}.${methodName}`);
+        if (h) return { hit: h, conf: "inferred" };
+        // Also check sibling Go files in the struct's package directory
+        if (unitFam === "go") {
+          const cDir = cls.path.lastIndexOf("/") === -1 ? "." : cls.path.slice(0, cls.path.lastIndexOf("/"));
+          for (const sib of goFilesByDir.get(cDir) ?? []) {
+            if (sib === cls.path || (excludeTests && isTestPath(sib))) continue;
+            const sh = lookup.getByPath(sib).find((s) => s.name === `${cls.name}.${methodName}`);
+            if (sh) return { hit: sh, conf: "inferred" };
+          }
+        }
+      }
+      return undefined;
+    };
 
     for (const call of unit.facts.calls) {
       const callerSym = call.callerQualifiedName ? localByName.get(call.callerQualifiedName) : undefined;
@@ -355,12 +429,8 @@ export function resolveEdgesForFiles(
           if (ownMethod) {
             target = ownMethod;
           } else {
-            // Same-package Go methods may live in sibling .go files in the same directory
-            if (unitFam === "go") {
-              const slash = unit.path.lastIndexOf("/");
-              const dir = slash === -1 ? "." : unit.path.slice(0, slash);
-              for (const sib of goFilesByDir.get(dir) ?? []) {
-                if (sib === unit.path) continue;
+            if (goSiblings.length > 0) {
+              for (const sib of goSiblings) {
                 const sibHit = lookup.getByPath(sib).find((s) => s.name === `${enclosingClass}.${call.callee}`);
                 if (sibHit) {
                   target = sibHit;
@@ -368,7 +438,6 @@ export function resolveEdgesForFiles(
                 }
               }
             }
-            // Walk base classes from `extends`
             if (!target) {
               const clsSym = localByName.get(enclosingClass);
               const bases = clsSym ? extendsMap.get(clsSym.id) ?? [] : [];
@@ -382,6 +451,15 @@ export function resolveEdgesForFiles(
               }
             }
           }
+        }
+      }
+
+      // Strategy 1.5: Locally inferred receiver type (`c: Context` -> `c.json()`, `builder = GlobBuilder::new()` -> `builder.build()`)
+      if (!target && call.receiverType) {
+        const typedHit = findMethodOnType(call.receiverType, call.callee);
+        if (typedHit) {
+          target = typedHit.hit;
+          confidence = typedHit.conf;
         }
       }
 
@@ -400,16 +478,27 @@ export function resolveEdgesForFiles(
         }
       }
 
-      // Strategy 3: Bare call -> same file, then explicit import binding, then imported files
+      // Strategy 3: Bare call -> same file, same-package Go siblings, explicit import binding, then imported files
       if (!target && !call.receiver) {
         const localHit = localByName.get(call.callee) ?? localByLeaf.get(call.callee);
         if (localHit) {
           target = localHit;
         } else {
-          const bound = bindings.get(call.callee);
-          if (bound) {
-            const targetSyms = lookup.getByPath(bound.targetPath);
-            target = targetSyms.find((s) => s.name === bound.imported || s.leafName === bound.imported);
+          if (goSiblings.length > 0) {
+            for (const sib of goSiblings) {
+              const sh = lookup.getByPath(sib).find((s) => s.name === call.callee);
+              if (sh) {
+                target = sh;
+                break;
+              }
+            }
+          }
+          if (!target) {
+            const bound = bindings.get(call.callee);
+            if (bound) {
+              const targetSyms = lookup.getByPath(bound.targetPath);
+              target = targetSyms.find((s) => s.name === bound.imported || s.leafName === bound.imported);
+            }
           }
           if (!target) {
             for (const impPath of impFiles) {
@@ -424,12 +513,11 @@ export function resolveEdgesForFiles(
         }
       }
 
-      // Strategy 4: Same-language-family unique match (explicitly marked `inferred`)
-      // Builtin noise filter applies ONLY here — explicit imports & local symbols always resolve!
+      // Strategy 4: Same-language-family unique match (explicitly marked `inferred`; prod files never infer into tests)
       if (!target && !BUILTIN_NOISE.has(call.callee)) {
         const g = call.receiver
-          ? lookup.findUniqueMethodByLeaf(unitFam, call.callee)
-          : lookup.findUniqueByName(unitFam, call.callee);
+          ? lookup.findUniqueMethodByLeaf(unitFam, call.callee, excludeTests)
+          : lookup.findUniqueByName(unitFam, call.callee, excludeTests);
         if (g) {
           target = g;
           confidence = "inferred";

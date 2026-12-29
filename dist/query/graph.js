@@ -3,6 +3,7 @@
  * (`calls`, `extends`, `imports`, `co_changes`) with explicit confidence tags
  * (`resolved` vs `inferred`) and exact `file:Lstart-Lend` coordinates at every hop.
  */
+import { isTestPath } from "../indexer/call-binder.js";
 function isOverloadStub(sym) {
     const sig = sym.signature.trim();
     if (sig.startsWith("@overload"))
@@ -37,7 +38,7 @@ function disambiguateSameFileOverloads(candidates) {
     }
     return null;
 }
-function resolveTarget(store, rawTarget, txId) {
+function resolveTarget(store, rawTarget, txId, preferProd = true) {
     const t = rawTarget.trim();
     if (!t)
         return { kind: "not_found" };
@@ -55,7 +56,18 @@ function resolveTarget(store, rawTarget, txId) {
         const dis = disambiguateSameFileOverloads(hits);
         if (dis)
             return { kind: "symbol", sym: dis.sym, overloadsSkipped: dis.skipped };
-        return { kind: "ambiguous", candidates: hits };
+        if (preferProd) {
+            const prodHits = hits.filter((h) => !isTestPath(h.path));
+            if (prodHits.length === 1)
+                return { kind: "symbol", sym: prodHits[0] };
+            if (prodHits.length > 1) {
+                const prodDis = disambiguateSameFileOverloads(prodHits);
+                if (prodDis)
+                    return { kind: "symbol", sym: prodDis.sym, overloadsSkipped: prodDis.skipped };
+            }
+        }
+        const sorted = [...hits].sort((a, b) => Number(isTestPath(a.path)) - Number(isTestPath(b.path)) || a.path.localeCompare(b.path) || a.lineStart - b.lineStart);
+        return { kind: "ambiguous", candidates: sorted };
     };
     // Exact file path?
     const clean = t.replace(/^(\.\/)+/, "");
@@ -92,7 +104,7 @@ export function queryGraph(store, sync, input) {
     const requestedDepth = input.depth ?? 2;
     const maxDepth = Math.max(1, Math.min(3, requestedDepth));
     const clampedDepthFrom = requestedDepth > 3 ? requestedDepth : undefined;
-    const resolved = resolveTarget(store, input.target, txId);
+    const resolved = resolveTarget(store, input.target, txId, input.includeTests !== true);
     if (resolved.kind === "not_found") {
         return { txId, status: "not_found", target: input.target, outgoing: [], incoming: [], coChanges: [] };
     }
@@ -116,6 +128,7 @@ export function queryGraph(store, sync, input) {
     }
     const rootId = resolved.kind === "file" ? `file:${resolved.file.path}` : resolved.sym.id;
     const rootPath = resolved.kind === "file" ? resolved.file.path : resolved.sym.path;
+    const includeTests = input.includeTests ?? isTestPath(rootPath);
     const allowedTypes = input.edgeTypes && input.edgeTypes.length > 0
         ? input.edgeTypes
         : resolved.kind === "file"
@@ -141,6 +154,7 @@ export function queryGraph(store, sync, input) {
             signature: s.signature,
         };
     };
+    const omittedTestNodes = new Set();
     const traverse = (dir) => {
         const hops = [];
         const visited = new Set([rootId]);
@@ -152,10 +166,23 @@ export function queryGraph(store, sync, input) {
                 const edges = dir === "out"
                     ? store.getEdges({ asOfTx: txId, fromId: curId, types: allowedTypes })
                     : store.getEdges({ asOfTx: txId, toId: curId, types: allowedTypes });
-                // Prioritize `resolved` edges before `inferred`
-                edges.sort((a, b) => (a.confidence === b.confidence ? a.id.localeCompare(b.id) : a.confidence === "resolved" ? -1 : 1));
+                // Prioritize production neighbors before test neighbors, then `resolved` before `inferred`
+                edges.sort((a, b) => {
+                    const aTest = isTestPath(dir === "out" ? a.toPath : a.fromPath) ? 1 : 0;
+                    const bTest = isTestPath(dir === "out" ? b.toPath : b.fromPath) ? 1 : 0;
+                    if (aTest !== bTest)
+                        return aTest - bTest;
+                    if (a.confidence !== b.confidence)
+                        return a.confidence === "resolved" ? -1 : 1;
+                    return a.id.localeCompare(b.id);
+                });
                 for (const e of edges) {
                     const neighborId = dir === "out" ? e.toId : e.fromId;
+                    const neighborPath = dir === "out" ? e.toPath : e.fromPath;
+                    if (!includeTests && isTestPath(neighborPath)) {
+                        omittedTestNodes.add(`${dir}:${neighborId}`);
+                        continue;
+                    }
                     if (visited.has(neighborId))
                         continue;
                     const info = describeNode(neighborId);
@@ -210,6 +237,7 @@ export function queryGraph(store, sync, input) {
         target: input.target,
         ...(clampedDepthFrom !== undefined ? { clampedDepthFrom } : {}),
         ...(resolved.kind === "symbol" && resolved.overloadsSkipped ? { overloadsSkipped: resolved.overloadsSkipped } : {}),
+        ...(omittedTestNodes.size > 0 ? { omittedTestHops: omittedTestNodes.size } : {}),
         root: resolved.kind === "file"
             ? {
                 id: rootId,

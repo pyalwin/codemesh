@@ -19,6 +19,7 @@ import { getLanguageConfig, getSupportedExtensions } from "../indexer/languages.
 import { computeCasKey, parseFileContent } from "../indexer/parser.js";
 import { ImportResolver } from "../indexer/import-resolver.js";
 import {
+  isTestPath,
   languageFamilyForPath,
   materializeFileSymbols,
   resolveEdgesForFiles,
@@ -48,13 +49,13 @@ class LazySqliteSymbolLookup implements SymbolLookup {
       "SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE path = ? AND xmax IS NULL",
     );
     this.stmtName = store.db.prepare(
-      "SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE name = ? AND xmax IS NULL LIMIT 8",
+      "SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE name = ? AND xmax IS NULL LIMIT 24",
     );
     this.stmtMethod = store.db.prepare(
-      "SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE leaf_name = ? AND kind = 'method' AND xmax IS NULL LIMIT 8",
+      "SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE leaf_name = ? AND kind = 'method' AND xmax IS NULL LIMIT 24",
     );
     this.stmtClass = store.db.prepare(
-      "SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE leaf_name = ? AND kind IN ('class', 'interface', 'struct') AND xmax IS NULL LIMIT 8",
+      "SELECT id, path, name, leaf_name, kind FROM tx_symbols WHERE leaf_name = ? AND kind IN ('class', 'interface', 'struct') AND xmax IS NULL LIMIT 24",
     );
   }
 
@@ -75,39 +76,41 @@ class LazySqliteSymbolLookup implements SymbolLookup {
   private pickUnique(
     rows: Array<{ id: string; path: string; name: string; leaf_name: string; kind: string }>,
     langFam: string,
+    excludeTests: boolean,
   ): SymbolStub | null {
     let match: SymbolStub | null = null;
     for (const r of rows) {
       if (languageFamilyForPath(r.path) !== langFam) continue;
+      if (excludeTests && isTestPath(r.path)) continue;
       if (match) return null; // ambiguous within language family
       match = this.mapRow(r);
     }
     return match;
   }
 
-  findUniqueByName(langFam: string, name: string): SymbolStub | null {
-    const k = `${langFam}:${name}`;
+  findUniqueByName(langFam: string, name: string, excludeTests = false): SymbolStub | null {
+    const k = `${langFam}:${excludeTests ? "p" : "a"}:${name}`;
     if (this.byNameCache.has(k)) return this.byNameCache.get(k)!;
     const rows = this.stmtName.all(name) as Array<{ id: string; path: string; name: string; leaf_name: string; kind: string }>;
-    const hit = this.pickUnique(rows, langFam);
+    const hit = this.pickUnique(rows, langFam, excludeTests);
     this.byNameCache.set(k, hit);
     return hit;
   }
 
-  findUniqueMethodByLeaf(langFam: string, leaf: string): SymbolStub | null {
-    const k = `${langFam}:${leaf}`;
+  findUniqueMethodByLeaf(langFam: string, leaf: string, excludeTests = false): SymbolStub | null {
+    const k = `${langFam}:${excludeTests ? "p" : "a"}:${leaf}`;
     if (this.byMethodCache.has(k)) return this.byMethodCache.get(k)!;
     const rows = this.stmtMethod.all(leaf) as Array<{ id: string; path: string; name: string; leaf_name: string; kind: string }>;
-    const hit = this.pickUnique(rows, langFam);
+    const hit = this.pickUnique(rows, langFam, excludeTests);
     this.byMethodCache.set(k, hit);
     return hit;
   }
 
-  findUniqueClassByName(langFam: string, leaf: string): SymbolStub | null {
-    const k = `${langFam}:${leaf}`;
+  findUniqueClassByName(langFam: string, leaf: string, excludeTests = false): SymbolStub | null {
+    const k = `${langFam}:${excludeTests ? "p" : "a"}:${leaf}`;
     if (this.byClassCache.has(k)) return this.byClassCache.get(k)!;
     const rows = this.stmtClass.all(leaf) as Array<{ id: string; path: string; name: string; leaf_name: string; kind: string }>;
-    const hit = this.pickUnique(rows, langFam);
+    const hit = this.pickUnique(rows, langFam, excludeTests);
     this.byClassCache.set(k, hit);
     return hit;
   }

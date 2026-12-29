@@ -12,6 +12,8 @@ export interface GraphInput {
     direction?: "out" | "in" | "both";
     depth?: number;
     edgeTypes?: EdgeType[];
+    /** Include test/spec/fixture files in graph hops. Defaults to false for production targets, true for test targets. */
+    includeTests?: boolean;
     asOfTx?: number;
     sessionId?: string;
     maxBytes?: number;
@@ -39,6 +41,8 @@ export interface GraphOutput {
     clampedDepthFrom?: number;
     /** Count of same-file overload/declaration stubs skipped when auto-selecting concrete implementation. */
     overloadsSkipped?: number;
+    /** Count of test-file hops omitted because includeTests was false on a production target. */
+    omittedTestHops?: number;
     root?: {
         id: string;
         path: string;
