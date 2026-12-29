@@ -838,6 +838,14 @@ export class CodeMeshStore {
             readAt: r.read_at,
         }));
     }
+    clearReadLedger(sessionId, path) {
+        if (path) {
+            this.db.prepare("DELETE FROM read_ledger WHERE session_id = ? AND path = ?").run(sessionId, path);
+        }
+        else {
+            this.db.prepare("DELETE FROM read_ledger WHERE session_id = ?").run(sessionId);
+        }
+    }
     // ─── Materialized View Cache ──────────────────────────────────────
     getCachedView(cacheKey, txId) {
         const row = this.db

@@ -11,7 +11,7 @@ function text(content) {
 export function createServer(engine) {
     const server = new McpServer({
         name: "codemesh",
-        version: "2.1.0",
+        version: "2.2.0",
     });
     // 1. Macro topology
     server.tool("codemesh_atlas", "Repo/dir map: modules, hubs, top symbol spans, imports, co-changes.", {

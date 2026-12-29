@@ -39,6 +39,7 @@ export declare class CodeMeshEngine {
     closeSession(sessionId: string): void;
     recordRead(entry: Omit<ReadLedgerEntry, "readAt">): void;
     getReadLedger(sessionId: string): ReadLedgerEntry[];
+    clearReadLedger(sessionId: string, path?: string): void;
 }
 export * from "./types.js";
 export type { SyncOptions, SyncResult } from "./sync.js";

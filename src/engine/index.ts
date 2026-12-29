@@ -112,6 +112,10 @@ export class CodeMeshEngine {
   getReadLedger(sessionId: string): ReadLedgerEntry[] {
     return this.store.getReadLedger(sessionId);
   }
+
+  clearReadLedger(sessionId: string, path?: string): void {
+    this.store.clearReadLedger(sessionId, path);
+  }
 }
 
 export * from "./types.js";

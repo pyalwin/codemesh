@@ -123,6 +123,7 @@ export declare class CodeMeshStore {
     listSessions(activeOnly?: boolean): SessionRecord[];
     recordRead(entry: Omit<ReadLedgerEntry, "readAt">): void;
     getReadLedger(sessionId: string): ReadLedgerEntry[];
+    clearReadLedger(sessionId: string, path?: string): void;
     getCachedView<T>(cacheKey: string, txId: number): T | null;
     putCachedView(cacheKey: string, txId: number, payload: unknown): void;
     /**

@@ -77,6 +77,9 @@ export class CodeMeshEngine {
     getReadLedger(sessionId) {
         return this.store.getReadLedger(sessionId);
     }
+    clearReadLedger(sessionId, path) {
+        this.store.clearReadLedger(sessionId, path);
+    }
 }
 export * from "./types.js";
 //# sourceMappingURL=index.js.map

@@ -5,42 +5,45 @@
  * Emits ultra-compact plain text by default for agent consumption, or
  * machine-readable JSON with `--json` for scripts and future harness hooks.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CodeMeshEngine } from "./engine/index.js";
+import { handleReadHook } from "./harness/read-hook.js";
 import { formatAtlas, formatGraph, formatLocate, formatNotesList, formatOutline, formatPinResult, formatTxDiff, formatTxStatus, } from "./format/compact-text.js";
 function readVersion() {
     try {
         const here = dirname(fileURLToPath(import.meta.url));
         const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf-8"));
-        return pkg.version ?? "2.0.0";
+        return pkg.version ?? "2.2.0";
     }
     catch {
-        return "2.0.0";
+        return "2.2.0";
     }
 }
 function printHelp() {
-    console.log(`codemesh ${readVersion()} — MVCC + CAS Codebase Navigation Memory
+    console.log(`codemesh ${readVersion()} — Versioned (MVCC), Content-Addressed Code Navigation Index
 
 Usage:
   codemesh index [--force] [--json]                     Full index or incremental MVCC sync
   codemesh sync [--json]                                Fast incremental MVCC sync
   codemesh atlas [path] [--depth N] [--as-of-tx N] [--session ID] [--max-bytes N] [--json]
                                                         Canonical repo or directory architecture map
-  codemesh locate <query> [--path P] [--kind K] [--limit N] [--no-refs] [--as-of-tx N] [--session ID] [--max-bytes N] [--json]
-                                                        Unified symbol + FTS + trigram + body-text locator
+  codemesh locate <query> | -q <q1> -q <q2> [--path P] [--kind K] [--limit N] [--no-refs] [--as-of-tx N] [--json]
+                                                        Unified symbol + FTS + trigram + body-text locator (supports batching)
   codemesh outline <target...> [--since-tx N] [--as-of-tx N] [--session ID] [--max-bytes N] [--json]
                                                         Lossless AST skeleton for 1-8 files or classes
-  codemesh graph <target> [--direction out|in|both] [--depth N] [--edge TYPE]... [--as-of-tx N] [--session ID] [--max-bytes N] [--json]
+  codemesh graph <target> [--direction out|in|both] [--depth N] [--edge TYPE]... [--as-of-tx N] [--json]
                                                         Multi-hop callers, callees, imports, extends, co-changes
   codemesh tx status [--session ID] [--json]            Show MVCC HEAD, sessions, and tx log
-  codemesh tx diff [--since-tx N] [--to-tx N] [--path P] [--session ID] [--max-bytes N] [--json]
+  codemesh tx diff [--since-tx N] [--to-tx N] [--path P] [--no-body] [--session ID] [--json]
                                                         Exact MVCC structural diff (modified vs moved)
   codemesh memory pin <target> <note> [--status verified|hypothesis] [--json]
                                                         Pin hash-bound invariant to file or symbol
   codemesh memory list [--path P] [--target T] [--as-of-tx N] [--json]
                                                         List pinned notes with MVCC freshness
+  codemesh hook [--min-lines N]                         Zero-turn MVCC Read-ledger hook (Claude Code & Antigravity stdin JSON)
+  codemesh hook config <claude|agy>                     Print ready-to-use hook config JSON for Claude Code or Antigravity
   codemesh gc [--keep-tx N] [--json]                    Horizon-safe MVCC vacuum (respects active sessions)
   codemesh --version | help
 
@@ -110,6 +113,73 @@ function main() {
     }
     if (cmd === "version" || flags.has("version") || flags.has("v")) {
         console.log(`codemesh ${readVersion()}`);
+        return;
+    }
+    if (cmd === "hook") {
+        const sub = positionals[1];
+        if (sub === "config") {
+            const target = positionals[2] ?? "claude";
+            const selfBin = `node ${join(dirname(fileURLToPath(import.meta.url)), "cli.js")} hook`;
+            if (target === "agy") {
+                console.log(JSON.stringify({
+                    "codemesh-mvcc-read-ledger": {
+                        PostToolUse: [
+                            {
+                                matcher: "read_file|view_file",
+                                hooks: [{ type: "command", command: selfBin, timeout: 10 }],
+                            },
+                        ],
+                    },
+                }, null, 2));
+            }
+            else {
+                console.log(JSON.stringify({
+                    hooks: {
+                        PreToolUse: [
+                            { matcher: "Read", hooks: [{ type: "command", command: selfBin }] },
+                        ],
+                        PostToolUse: [
+                            { matcher: "Read", hooks: [{ type: "command", command: selfBin }] },
+                        ],
+                        PreCompact: [
+                            { matcher: "*", hooks: [{ type: "command", command: selfBin }] },
+                        ],
+                    },
+                }, null, 2));
+            }
+            return;
+        }
+        // Read stdin JSON and always fail open (`{}` + exit 0)
+        try {
+            const raw = readFileSync(0, "utf-8").trim();
+            if (!raw) {
+                console.log("{}");
+                return;
+            }
+            const payload = JSON.parse(raw);
+            const payloadCwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : undefined;
+            const hookRoot = process.env.CODEMESH_PROJECT_ROOT || payloadCwd || process.cwd();
+            const dbPath = join(hookRoot, ".codemesh", "codemesh.db");
+            if (!existsSync(dbPath)) {
+                // Never block native Read to build a cold index; fail open immediately
+                console.log("{}");
+                return;
+            }
+            const hookEngine = new CodeMeshEngine({ projectRoot: hookRoot, dbPath });
+            try {
+                const resp = handleReadHook(hookEngine, payload, {
+                    minLines: getInt(flags, "min-lines"),
+                    maxDeltaBytes: getInt(flags, "max-bytes"),
+                });
+                console.log(JSON.stringify(resp));
+            }
+            finally {
+                hookEngine.close();
+            }
+        }
+        catch {
+            console.log("{}");
+        }
         return;
     }
     const asJson = flags.has("json");
