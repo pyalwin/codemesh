@@ -133,7 +133,20 @@ On Turns 2–3 specifically in Claude Code, `codemesh hook` cut uncached input t
 | **Antigravity (`gemini-helium-medium`)** | `v2.1` | CLI: +14.6% / MCP: +15.9% | +6.0% / +10.8% | +24.1% / +17.2% | **Won on large repos** (`pydantic` 3,447 files MCP **−24.7%**; `hono` CLI **−11.6%**); lost on 105-file repos (`gin`, `ripgrep`, 1-file `delta`) where native `rg`/`git diff` finishes in 2–4 calls. |
 | **Codex CLI (`gpt-6.2-sol`)** | `v2.0` | MCP: +34.3% | **−18.1%** | +15.4% | Pre-`v2.1` MCP schema overhead & sequential `locate` fanout outweighed byte savings on single-shot tasks (prompted `v2.1` batching, schema slimming, and bug fixes). |
 
-**Bottom line:** Enable **`codemesh hook`** for effortless multi-turn savings across every repo; use **Codemesh CLI** selectively for large repositories, multi-hop call graphs, and cross-session deltas rather than forcing MCP ahead of `rg`/`git diff` on tiny 1-file single-shot lookups.
+### 4. Deep-Research Quality & Cost — Low vs High Model (`eval/deep_research_eval.py`)
+
+6-part senior-architect deep dive on **Pydantic v2 (3,447 files, 24,018 symbols)** with zero internal paths or symbol names given, comparing **Low (`claude-haiku-5-5`)** vs **High (`claude-opus-5-6`)**:
+
+| Model Tier | Arm | Accuracy / Quality Notes | Citation Grounding | Time | Turns | Input Tokens | Uncached (`cc`) | Output | Real USD |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Low (`haiku`)** | Native | Misattributed `fields.py:1601` to `ModelPrivateAttr.__init__` | 87.8% (43/49) | 153.7s | 36 | 1,868,198 | 89,876 | 34,596 | \$0.0531 |
+| | **Codemesh v2.2** | **All 6 parts accurate** (`PrivateAttr` exact) | **93.5% (29/31)** | **121.9s (−20.7%)** | **26 (−27.8%)** | **1,244,877 (−33.4%)** | **66,153 (−26.4%)** | **26,125 (−24.5%)** | **\$0.0381 (−28.2%)** |
+| **High (`opus`)** | Native | All 6 parts accurate | 82.5% (33/40) | **80.2s** | **20** | **697,369** | **129,149** | **10,506** | **\$1.3570** |
+| | Codemesh v2.2 | All 6 parts accurate | **94.4% (34/36)** | 80.3s (+0.2%) | 21 (+5%) | 710,656 (+1.9%) | 138,903 (+7.6%) | 10,666 (+1.5%) | \$1.4389 (+6.0%) |
+
+**Key takeaway:** Codemesh acts as **structural scaffolding for smaller/cheaper models** — cutting `haiku`'s turn thrashing by **−27.8%**, input tokens by **−33.4%**, and USD cost by **−28.2%**, eliminating enclosing-symbol misattribution, and reaching Opus-level architectural completeness at **35.6× lower cost** (`\$0.0381` vs `\$1.3570`). Flagship `opus` already navigates well natively, so Codemesh mainly tightens citation grounding (`94.4%` vs `82.5%`) at near-neutral cost (`+6.0%`).
+
+**Bottom line:** Enable **`codemesh hook`** for effortless multi-turn savings across every repo; use **Codemesh CLI** for medium-to-large repos, deep research with fast/cheap models, multi-hop call graphs, and cross-session deltas rather than forcing MCP ahead of `rg`/`git diff` on tiny 1-file single-shot lookups.
 
 ---
 
