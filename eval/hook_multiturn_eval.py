@@ -242,10 +242,10 @@ def run_claude_session(arm: str, model: str) -> dict:
             "cached_tokens": sum(t["cached_tokens"] for t in turns_out),
             "uncached_tokens": sum(t["uncached_tokens"] for t in turns_out),
             "output_tokens": sum(t["output_tokens"] for t in turns_out),
-            "cost_usd": round(sum(t["cost_usd"] for t in turns_out), 5),
+            "session_cost_usd": turns_out[-1]["cost_usd"] if turns_out else 0.0,
             "t2_t3_tool_bytes": sum(t["tool_bytes"] for t in turns_out[1:]),
             "t2_t3_uncached": sum(t["uncached_tokens"] for t in turns_out[1:]),
-            "t2_t3_cost_usd": round(sum(t["cost_usd"] for t in turns_out[1:]), 5),
+            "t2_t3_cost_usd": round((turns_out[-1]["cost_usd"] - turns_out[0]["cost_usd"]), 5) if len(turns_out) >= 2 else 0.0,
         },
     }
 

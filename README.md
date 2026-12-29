@@ -98,20 +98,32 @@ Optional MCP server config:
 
 We benchmarked Codemesh end-to-end against native tools on real open-source repos (`gin`, `hono`, `pydantic`, `ripgrep`, plus a controlled Gin `context.go` edit) across **Claude Code**, **Antigravity CLI**, and **Codex CLI**.
 
-### 1. Multi-Turn Repeated-Read & Post-Edit Harness Hook (`eval/hook_multiturn_eval.py`)
+### 1. Realistic 4-Turn Developer Lifecycle (`eval/dev_workflow_eval.py`)
+
+Organic onboarding → feature implementation + unit tests → non-conflicting colleague merge + review follow-ups → final PR verification on **Claude Code (`sonnet`)** with independent real test-suite verification (`go test -count=1 .` on `gin`, `npx vp test --run src/context.test.ts` on `hono`). All 4 sessions passed 100% of real tests and symbol checks:
+
+| Repo (Workflow) | Arm | LLM Turns | Tool Calls | Time | Input Tokens | Uncached | Output | True Session USD |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`gin`** (Go, 105 files) | Native | 18 | 14 | 55.28 s | 443,983 | 34,856 | 6,492 | \$0.2452 |
+| | **Codemesh v2.2** | **10 (−44%)** | **6 (−57%)** | **45.34 s (−18%)** | **304,885 (−31.3%)** | **25,937 (−25.6%)** | **4,985 (−23.2%)** | **\$0.1814 (−26.0%)** |
+| **`hono`** (TS, 418 files) | Native | 14 | 10 | 162.58 s | 488,808 | 39,375 | 9,807 | \$0.3004 |
+| | **Codemesh v2.2** | **11 (−21%)** | **7 (−30%)** | **67.78 s (−58%)** | **385,684 (−21.1%)** | **38,824 (−1.4%)** | **8,127 (−17.1%)** | **\$0.2712 (−9.7%)** |
+| **Combined (`n=1`/repo)** | **Codemesh vs Native** | **−34.4%** | **−45.8%** | **−48.1%** | **−26.0%** | **−12.8%** | **−19.5%** | **−17.0%** (`\$0.4526` vs `\$0.5456`) |
+
+### 2. Multi-Turn Repeated-Read & Post-Edit Harness Hook (`eval/hook_multiturn_eval.py`)
 
 3-turn live sessions on `gin/context.go` (Turn 1: cold read `L1-400` → Turn 2: unchanged re-read → external edit shifting `+2L` & editing `MustGet`/`GetString` → Turn 3: post-edit re-read). **Identical prompts, zero MCP schemas, 10/10 (100%) accuracy on all arms:**
 
-| Agent / Model | Arm | Total Input | Uncached Input | T2+T3 Tool Bytes | Total Cost / Time |
+| Agent / Model | Arm | Total Input | Uncached Input | T2+T3 Tool Bytes | True Session Cost / Time |
 |---|---|---:|---:|---:|---:|
-| **Claude Code (`sonnet`)** | Native `Read` | 180,123 | 29,230 | 26,298 B | \$0.3273 / 9.31s |
-| | **`codemesh hook`** | **158,948 (−11.8%)** | **18,831 (−35.6%)** | **1,109 B (−95.8%)** | **\$0.2639 (−19.4%)** / 10.11s |
+| **Claude Code (`sonnet`)** | Native `Read` | 180,123 | 29,230 | 26,298 B | \$0.1427 / 9.31s |
+| | **`codemesh hook`** | **158,948 (−11.8%)** | **18,831 (−35.6%)** | **1,109 B (−95.8%)** | **\$0.1005 (−29.6%)** / 10.11s |
 | **Antigravity (`gemini-helium-medium`)** | Native `read_file` | 292,807 | 82,765 | — | 80.65s (19,148 out tok) |
 | | **`codemesh hook`** | **254,181 (−13.2%)** | **70,768 (−14.5%)** | *(PostToolUse overwrite)* | **65.21s (−19.1%)** (12,195 out tok) |
 
-On Turns 2–3 specifically in Claude Code, `codemesh hook` cut uncached input tokens by **−88.0%** (`1,425` vs `11,827`) and real billed USD by **−25.1%** (`\$0.1879` vs `\$0.2508`).
+On Turns 2–3 specifically in Claude Code, `codemesh hook` cut uncached input tokens by **−88.0%** (`1,425` vs `11,827`) and marginal USD cost by **−63.0%** (`\$0.0245` vs `\$0.0662`).
 
-### 2. Single-Shot 1-Turn Investigations (`eval/live_ab_suite.py`, 5 Tasks × All 100% Accurate)
+### 3. Single-Shot 1-Turn Investigations (`eval/live_ab_suite.py`, 5 Tasks × All 100% Accurate)
 
 | Harness / Model | Version | Best Arm vs Native (Total Input) | Uncached Delta | Wall Time / Cost | Honest Takeaway |
 |---|---|---:|---:|---:|---|
