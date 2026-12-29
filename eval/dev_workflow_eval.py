@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 """
-Realistic End-to-End Developer Workflow A/B Evaluation:
-  Onboarding -> Feature Implementation + Unit Tests -> Colleague Edit + Review Follow-Up -> PR Summary
+Publication-Grade Realistic 4-Turn Developer Lifecycle A/B Evaluation:
+  Onboarding -> Feature Implementation + Unit Tests -> Colleague Merge + Review Follow-Up -> PR Summary
 
-Compares stock native Claude Code vs Claude Code + Codemesh v2.2 (CLI + Zero-Turn MVCC Read Hook)
-on TWO real open-source repositories with REAL local test suites:
-  1. `gin`  (Go, 105 files, `go test -count=1 .`)
-  2. `hono` (TypeScript, 418 files, `npx vp test --run src/context.test.ts`)
-
-No artificial "read lines 1-400 twice" instructions: the agent chooses all tools organically.
-An independent post-run verifier executes the real test suite and checks symbol/test presence.
+Controls for LLM prompt-cache warming & order bias:
+  1. Runs a throwaway system-prompt warmup call before any measured session so the
+     harness's static system prompt / built-in tool cache is warm from Run 1.
+  2. Uses ABBA counterbalanced repeats per repo (`native -> codemesh` on odd reps,
+     `codemesh -> native` on even reps) so both arms get identical order exposure.
+  3. Runs every session in an isolated temp workspace so zero repo/conversation tokens
+     bleed across arms via prompt cache.
+  4. Tracks exact `cache_creation_input_tokens`, `cache_read_input_tokens`,
+     `raw_input_tokens`, `output_tokens`, cumulative `session_cost_usd`,
+     `codemesh_cli_calls`, and `hook_intercepts`.
+  5. Independently executes each repo's real test suite (`go test`, `vp test`) after
+     each session finishes.
 """
 
 import argparse
 import json
 import os
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -121,10 +127,39 @@ WORKFLOWS = {
 }
 
 
-def prepare_workspace(wf_name: str, arm: str) -> Path:
+def warmup_claude(model: str) -> None:
+    """Warm up static Claude Code system prompt / built-in tool schema cache once before Run 1."""
+    claude_bin = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
+    print(f"[warmup] priming static system-prompt cache for claude ({model})...", file=sys.stderr, flush=True)
+    subprocess.run(
+        [
+            claude_bin,
+            "-p",
+            "Reply with exactly: READY",
+            "--output-format",
+            "json",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--mcp-config",
+            '{"mcpServers":{}}',
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            model,
+        ],
+        cwd=str(REPO_ROOT),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+
+
+def prepare_workspace(wf_name: str, arm: str, rep: int) -> Path:
     wf = WORKFLOWS[wf_name]
     src: Path = wf["source"]
-    tmp = Path(tempfile.mkdtemp(prefix=f"cm-devwf-{wf_name}-{arm}-"))
+    tmp = Path(tempfile.mkdtemp(prefix=f"cm-devwf-{wf_name}-r{rep}-{arm}-"))
     repo = tmp / "repo"
 
     def ignore_fn(d: str, names: list[str]) -> list[str]:
@@ -156,15 +191,14 @@ def prepare_workspace(wf_name: str, arm: str) -> Path:
 def apply_colleague_edit(repo: Path, rel_path: str, shift_lines: list[str]) -> None:
     target = repo / rel_path
     orig = target.read_text(encoding="utf-8")
-    # Insert shift comment block at line 1 (safe in Go before package? No! In Go comments before `package` are 100% valid!)
     updated = "\n".join(shift_lines) + "\n" + orig
     target.write_text(updated, encoding="utf-8")
 
 
-def run_workflow(wf_name: str, arm: str, model: str) -> dict:
+def run_workflow(wf_name: str, arm: str, rep: int, order_pos: int, model: str) -> dict:
     claude_bin = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude")
     wf = WORKFLOWS[wf_name]
-    repo = prepare_workspace(wf_name, arm)
+    repo = prepare_workspace(wf_name, arm, rep)
 
     settings = None
     if arm == "codemesh":
@@ -231,6 +265,7 @@ def run_workflow(wf_name: str, arm: str, model: str) -> dict:
 
             tool_bytes = 0
             tools: dict[str, int] = {}
+            codemesh_cli_calls = 0
             hook_intercepts = 0
             res_ev = None
 
@@ -250,6 +285,10 @@ def run_workflow(wf_name: str, arm: str, model: str) -> dict:
                         if isinstance(blk, dict) and blk.get("type") == "tool_use":
                             n = blk.get("name", "unknown")
                             tools[n] = tools.get(n, 0) + 1
+                            if n == "Bash":
+                                cmd_arg = str((blk.get("input") or {}).get("command", ""))
+                                if "cli.js" in cmd_arg or "codemesh" in cmd_arg:
+                                    codemesh_cli_calls += 1
                 elif t == "user":
                     for blk in (ev.get("message", {}).get("content") or []):
                         if isinstance(blk, dict) and blk.get("type") == "tool_result":
@@ -268,6 +307,10 @@ def run_workflow(wf_name: str, arm: str, model: str) -> dict:
             cc = int(u.get("cache_creation_input_tokens", 0))
             cr = int(u.get("cache_read_input_tokens", 0))
             out_tok = int(u.get("output_tokens", 0))
+            cum_usd = round(float((res_ev or {}).get("total_cost_usd") or 0.0), 5)
+            prev_usd = turns_out[-1]["cumulative_cost_usd"] if turns_out else 0.0
+            turn_usd = round(max(0.0, cum_usd - prev_usd), 5)
+
             row = {
                 "turn": tid,
                 "status": "SUCCESS" if (res_ev and not res_ev.get("is_error")) else "ERROR",
@@ -275,26 +318,28 @@ def run_workflow(wf_name: str, arm: str, model: str) -> dict:
                 "num_turns": int((res_ev or {}).get("num_turns") or 0),
                 "calls": sum(tools.values()),
                 "tools": tools,
+                "codemesh_cli_calls": codemesh_cli_calls,
                 "hook_intercepts": hook_intercepts,
                 "tool_bytes": tool_bytes,
                 "input_tokens": in_raw + cc + cr,
                 "cached_tokens": cr,
+                "cache_creation_tokens": cc,
+                "raw_input_tokens": in_raw,
                 "uncached_tokens": in_raw + cc,
                 "output_tokens": out_tok,
-                "cost_usd": round(float((res_ev or {}).get("total_cost_usd") or 0.0), 5),
+                "turn_cost_usd": turn_usd,
+                "cumulative_cost_usd": cum_usd,
                 "response": (res_ev or {}).get("result", ""),
             }
             turns_out.append(row)
             print(
-                f"  [{wf_name}:{arm}] {tid}: {row['status']} {row['seconds']}s llm_turns={row['num_turns']} "
-                f"calls={row['calls']} hooks={hook_intercepts} bytes={tool_bytes:,} "
-                f"in={row['input_tokens']:,} uncached={row['uncached_tokens']:,} out={out_tok:,} "
-                f"${row['cost_usd']:.4f} tools={tools}",
+                f"  [{wf_name}:r{rep}:pos{order_pos}:{arm}] {tid}: {row['status']} {row['seconds']}s "
+                f"turns={row['num_turns']} calls={row['calls']} cm_cli={codemesh_cli_calls} hooks={hook_intercepts} "
+                f"in={row['input_tokens']:,} cc={cc:,} cr={cr:,} out={out_tok:,} +${turn_usd:.4f} (cum ${cum_usd:.4f})",
                 file=sys.stderr,
                 flush=True,
             )
 
-        # Independent automated verification: real test suite + symbol check + git diff stat
         vproc = subprocess.run(
             wf["verify_cmd"],
             cwd=str(repo),
@@ -308,7 +353,7 @@ def run_workflow(wf_name: str, arm: str, model: str) -> dict:
         diff_stat = subprocess.check_output(["git", "diff", "--stat"], cwd=str(repo), text=True).strip()
         symbols_found = [sym for sym in wf["required_symbols"] if sym in diff_txt]
         print(
-            f"  [{wf_name}:{arm}] VERIFY: passed={verify_passed} symbols={symbols_found}/{wf['required_symbols']}",
+            f"  [{wf_name}:r{rep}:{arm}] VERIFY: passed={verify_passed} symbols={symbols_found}/{wf['required_symbols']}",
             file=sys.stderr,
             flush=True,
         )
@@ -317,6 +362,8 @@ def run_workflow(wf_name: str, arm: str, model: str) -> dict:
 
     return {
         "workflow": wf_name,
+        "rep": rep,
+        "order_pos": order_pos,
         "arm": arm,
         "verify_passed": verify_passed,
         "symbols_found": symbols_found,
@@ -328,47 +375,90 @@ def run_workflow(wf_name: str, arm: str, model: str) -> dict:
             "seconds": round(sum(t["seconds"] for t in turns_out), 2),
             "llm_turns": sum(t["num_turns"] for t in turns_out),
             "calls": sum(t["calls"] for t in turns_out),
+            "codemesh_cli_calls": sum(t["codemesh_cli_calls"] for t in turns_out),
             "hook_intercepts": sum(t["hook_intercepts"] for t in turns_out),
             "tool_bytes": sum(t["tool_bytes"] for t in turns_out),
             "input_tokens": sum(t["input_tokens"] for t in turns_out),
             "cached_tokens": sum(t["cached_tokens"] for t in turns_out),
+            "cache_creation_tokens": sum(t["cache_creation_tokens"] for t in turns_out),
             "uncached_tokens": sum(t["uncached_tokens"] for t in turns_out),
             "output_tokens": sum(t["output_tokens"] for t in turns_out),
-            "session_cost_usd": turns_out[-1]["cost_usd"] if turns_out else 0.0,
+            "session_cost_usd": turns_out[-1]["cumulative_cost_usd"] if turns_out else 0.0,
+            "t1_cache_creation": turns_out[0]["cache_creation_tokens"] if turns_out else 0,
+            "t1_cached": turns_out[0]["cached_tokens"] if turns_out else 0,
         },
     }
 
 
+def aggregate(runs: list[dict]) -> dict:
+    def mean(k: str) -> float:
+        return round(statistics.mean(r["totals"][k] for r in runs), 5)
+
+    def tot(k: str) -> float:
+        return round(sum(r["totals"][k] for r in runs), 5)
+
+    return {
+        "n": len(runs),
+        "all_verified": all(r["verify_passed"] for r in runs),
+        "sum_seconds": tot("seconds"),
+        "mean_seconds": mean("seconds"),
+        "sum_llm_turns": int(tot("llm_turns")),
+        "sum_calls": int(tot("calls")),
+        "sum_codemesh_cli_calls": int(tot("codemesh_cli_calls")),
+        "sum_hook_intercepts": int(tot("hook_intercepts")),
+        "sum_input_tokens": int(tot("input_tokens")),
+        "sum_cached_tokens": int(tot("cached_tokens")),
+        "sum_cache_creation_tokens": int(tot("cache_creation_tokens")),
+        "sum_uncached_tokens": int(tot("uncached_tokens")),
+        "sum_output_tokens": int(tot("output_tokens")),
+        "sum_session_cost_usd": tot("session_cost_usd"),
+        "mean_session_cost_usd": mean("session_cost_usd"),
+    }
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Realistic 4-turn Developer Onboarding + Feature + Review A/B Eval")
+    parser = argparse.ArgumentParser(description="ABBA Counterbalanced 4-Turn Developer Lifecycle A/B Eval")
     parser.add_argument("--workflows", default="gin,hono")
     parser.add_argument("--model", default="sonnet")
-    parser.add_argument("--out", default="/tmp/dev_workflow_ab.json")
+    parser.add_argument("--repeats", type=int, default=2, help="Number of ABBA counterbalanced pairs per repo")
+    parser.add_argument("--skip-warmup", action="store_true")
+    parser.add_argument("--out", default="/tmp/dev_workflow_abba.json")
     args = parser.parse_args()
 
-    results = {}
-    for idx, wf_name in enumerate(args.workflows.split(",")):
-        wf_name = wf_name.strip()
-        print(f"\n=== WORKFLOW: {wf_name} (4-turn real developer lifecycle) ===", file=sys.stderr, flush=True)
-        arms = ("native", "codemesh") if idx % 2 == 0 else ("codemesh", "native")
-        wf_res = {}
-        for arm in arms:
-            wf_res[arm] = run_workflow(wf_name, arm, args.model)
-        results[wf_name] = wf_res
+    if not args.skip_warmup:
+        warmup_claude(args.model)
 
-    Path(args.out).write_text(json.dumps(results, indent=2), encoding="utf-8")
-    summary = {
-        wf: {
-            arm: {
-                "verify_passed": data["verify_passed"],
-                "symbols": f"{len(data['symbols_found'])}/{len(data['required_symbols'])}",
-                **data["totals"],
-            }
-            for arm, data in arms_data.items()
+    all_runs: list[dict] = []
+    for wf_name in [w.strip() for w in args.workflows.split(",") if w.strip()]:
+        for rep in range(1, args.repeats + 1):
+            # ABBA counterbalancing: rep 1 = native -> codemesh, rep 2 = codemesh -> native, etc.
+            arms = ("native", "codemesh") if rep % 2 == 1 else ("codemesh", "native")
+            print(f"\n=== {wf_name.upper()} rep {rep}/{args.repeats} (order: {arms[0]} -> {arms[1]}) ===", file=sys.stderr, flush=True)
+            for pos, arm in enumerate(arms, start=1):
+                all_runs.append(run_workflow(wf_name, arm, rep, pos, args.model))
+
+    by_wf = {}
+    for wf_name in [w.strip() for w in args.workflows.split(",") if w.strip()]:
+        by_wf[wf_name] = {
+            "native": aggregate([r for r in all_runs if r["workflow"] == wf_name and r["arm"] == "native"]),
+            "codemesh": aggregate([r for r in all_runs if r["workflow"] == wf_name and r["arm"] == "codemesh"]),
         }
-        for wf, arms_data in results.items()
+
+    overall = {
+        "native": aggregate([r for r in all_runs if r["arm"] == "native"]),
+        "codemesh": aggregate([r for r in all_runs if r["arm"] == "codemesh"]),
     }
-    print(json.dumps(summary, indent=2))
+
+    report = {
+        "model": args.model,
+        "repeats": args.repeats,
+        "warmup": not args.skip_warmup,
+        "overall": overall,
+        "by_workflow": by_wf,
+        "runs": all_runs,
+    }
+    Path(args.out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps({"overall": overall, "by_workflow": by_wf}, indent=2))
 
 
 if __name__ == "__main__":

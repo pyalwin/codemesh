@@ -98,17 +98,19 @@ Optional MCP server config:
 
 We benchmarked Codemesh end-to-end against native tools on real open-source repos (`gin`, `hono`, `pydantic`, `ripgrep`, plus a controlled Gin `context.go` edit) across **Claude Code**, **Antigravity CLI**, and **Codex CLI**.
 
-### 1. Realistic 4-Turn Developer Lifecycle (`eval/dev_workflow_eval.py`)
+### 1. Realistic 4-Turn Developer Lifecycle — ABBA Counterbalanced (`eval/dev_workflow_eval.py`)
 
-Organic onboarding → feature implementation + unit tests → non-conflicting colleague merge + review follow-ups → final PR verification on **Claude Code (`sonnet`)** with independent real test-suite verification (`go test -count=1 .` on `gin`, `npx vp test --run src/context.test.ts` on `hono`). All 4 sessions passed 100% of real tests and symbol checks:
+Warmup-primed, ABBA counterbalanced (`native → codemesh` on rep 1, `codemesh → native` on rep 2; 8 full 4-turn sessions = 32 turns) on **Claude Code (`sonnet`)**: organic onboarding → feature implementation + unit tests → non-conflicting colleague merge + review follow-ups → final PR verification. All 8/8 sessions passed independent real test-suite verification (`go test -count=1 .` on `gin`, `npx vp test --run src/context.test.ts` on `hono`):
 
-| Repo (Workflow) | Arm | LLM Turns | Tool Calls | Time | Input Tokens | Uncached | Output | True Session USD |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **`gin`** (Go, 105 files) | Native | 18 | 14 | 55.28 s | 443,983 | 34,856 | 6,492 | \$0.2452 |
-| | **Codemesh v2.2** | **10 (−44%)** | **6 (−57%)** | **45.34 s (−18%)** | **304,885 (−31.3%)** | **25,937 (−25.6%)** | **4,985 (−23.2%)** | **\$0.1814 (−26.0%)** |
-| **`hono`** (TS, 418 files) | Native | 14 | 10 | 162.58 s | 488,808 | 39,375 | 9,807 | \$0.3004 |
-| | **Codemesh v2.2** | **11 (−21%)** | **7 (−30%)** | **67.78 s (−58%)** | **385,684 (−21.1%)** | **38,824 (−1.4%)** | **8,127 (−17.1%)** | **\$0.2712 (−9.7%)** |
-| **Combined (`n=1`/repo)** | **Codemesh vs Native** | **−34.4%** | **−45.8%** | **−48.1%** | **−26.0%** | **−12.8%** | **−19.5%** | **−17.0%** (`\$0.4526` vs `\$0.5456`) |
+| Repo (2 ABBA Pairs Each) | Arm | Real Tests | Mean Time | Total Turns / Calls | Total Input | Uncached (`cc`) | Output | Mean Session USD |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| **`hono`** (TS, 418 files) | Native | 2/2 PASS | 92.79 s | 28 / 20 | 958,169 | 89,290 | 18,095 | \$0.3126 (`\$0.2890`, `\$0.3361`) |
+| | **Codemesh v2.2** | **2/2 PASS** | **83.16 s (−10.4%)** | **27 / 19** | **830,111 (−13.4%)** | **71,195 (−20.3%)** | **15,854 (−12.4%)** | **\$0.2597 (−16.9%)** (`\$0.2611`, `\$0.2582`) |
+| **`gin`** (Go, 105 files) | Native | 2/2 PASS | **44.82 s** | **20 / 12** | **665,979** | 59,509 | **10,197** | **\$0.2004** (`\$0.1954`, `\$0.2053`) |
+| | Codemesh v2.2 | 2/2 PASS | 51.07 s (+13.9%) | 24 / 16 | 705,583 (+5.9%) | **57,029 (−4.2%)** | 11,309 (+10.9%) | \$0.2031 (+1.4%) (`\$0.2076`, `\$0.1985`) |
+| **Overall (4 ABBA Pairs)** | **Codemesh vs Native** | **8/8 PASS** | **−2.5%** | +6.3% / +9.4% | **−5.4%** | **−13.8%** | **−4.0%** | **−9.8%** (`\$0.2314` vs `\$0.2565`) |
+
+Notice the clear repo-scale boundary: on the small 105-file flat repo (`gin`), Codemesh breaks even (`+1.4%` USD, `−4.2%` uncached); on the 418-file multi-module repo (`hono`), Codemesh won **both** ABBA pairs regardless of run order (**−16.9% real USD, −20.3% uncached tokens, −10.4% time**), with much tighter cost consistency (`\$0.2582–\$0.2611` vs native `\$0.2890–\$0.3361`).
 
 ### 2. Multi-Turn Repeated-Read & Post-Edit Harness Hook (`eval/hook_multiturn_eval.py`)
 
