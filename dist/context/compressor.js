@@ -32,9 +32,14 @@ function clipLine(line, maxChars = 140) {
     const clean = line.replace(/\s+/g, " ").trim();
     return clean.length <= maxChars ? clean : clean.slice(0, maxChars - 3) + "...";
 }
+// Quiet pytest replaces the equals-delimited banner with a final counts line.
+// Anchor to the last line so assertion samples and nested pytester runs cannot win.
+const quietPytest = /(?:^|\n)((?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?|retried)(?:, )?)+) in [\d.]+s(?: \([\d:]+\))?\s*$/i;
 function detectKind(clean, command, explicit) {
     if (explicit)
         return explicit;
+    if (quietPytest.test(clean))
+        return "test_run";
     const cmd = (command ?? "").toLowerCase();
     if (/\b(pytest|vitest|jest|mocha|go test|cargo test|unittest|rspec|phpunit)\b/.test(cmd) ||
         /={3,}\s+.*?\b(passed|failed|error|errors)\b.*?\s+in\s+[\d.]+s\s+={3,}/i.test(clean) ||
@@ -58,12 +63,14 @@ function detectKind(clean, command, explicit) {
 function parsePytest(clean) {
     const summaryRe = /=+\s+([^=\n]*\b(?:\d+\s+(?:passed|failed|error|errors|skipped|xfailed|xpassed|deselected|warnings?))\b[^=\n]*?)(?:\s+in\s+[\d.]+s)?\s*=+/gi;
     const matches = [...clean.matchAll(summaryRe)];
-    const hasPytestMarkers = matches.length > 0 ||
+    const quiet = clean.match(quietPytest);
+    const hasPytestMarkers = quiet !== null ||
+        matches.length > 0 ||
         /^\s*(?:FAILED|ERROR)\s+\S+::\S+/m.test(clean) ||
         /short test summary info/i.test(clean);
     if (!hasPytestMarkers)
         return null;
-    const lastSummary = matches.length > 0 ? matches[matches.length - 1][1] : "";
+    const lastSummary = quiet?.[1] ?? matches.at(-1)?.[1] ?? "";
     const extractCount = (re) => {
         const m = lastSummary.match(re);
         return m ? Number(m[1]) : undefined;
@@ -577,7 +584,7 @@ export function compressObservation(input) {
         summary.command = input.command;
     if (input.exitCode !== undefined) {
         summary.exitCode = input.exitCode;
-        if (input.exitCode !== 0 && summary.status === "ok") {
+        if (input.exitCode !== 0 && (summary.status === "ok" || summary.status === "passed")) {
             summary.status = "error";
         }
     }

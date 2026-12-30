@@ -1,0 +1,7 @@
+#!/bin/sh
+root="$(cd "$(dirname "$0")" && pwd)"
+export PYTHONPATH="$root/src"
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+export PATH="$root/../.venv/bin:$PATH"
+export HYPOTHESIS_STORAGE_DIRECTORY="$root/.hypothesis"
+exec "$root/../.venv/bin/python" -m pytest "$@"

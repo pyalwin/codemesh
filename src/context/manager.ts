@@ -15,8 +15,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { join, relative, isAbsolute } from "node:path";
 import type { CodeMeshStore } from "../engine/mvcc.js";
 import type { SyncEngine } from "../engine/sync.js";
 import type {
@@ -169,7 +169,7 @@ export class ContextManager {
   private readonly sync: SyncEngine;
   private readonly projectRoot: string;
 
-  constructor(store: CodeMeshStore, sync: SyncEngine, projectRoot: string, sessionId: string) {
+  constructor(store: CodeMeshStore, sync: SyncEngine, projectRoot: string, sessionId: string, private readonly filesystemOnly = false) {
     this.store = store;
     this.sync = sync;
     this.projectRoot = projectRoot;
@@ -197,7 +197,7 @@ export class ContextManager {
     const l1Budget = Math.max(512, opts.l1Budget ?? DEFAULT_L1_BUDGET);
     const l2Budget = Math.max(512, opts.l2Budget ?? DEFAULT_L2_BUDGET);
     const l3Budget = Math.max(1024, opts.l3Budget ?? DEFAULT_L3_BUDGET);
-    const txId = this.sync.ensureSynced();
+    const txId = this.filesystemOnly ? 0 : this.sync.ensureSynced();
 
     const taskPrompt = opts.taskPrompt;
     const systemRules = (opts.systemRules ?? "").trim();
@@ -218,7 +218,7 @@ export class ContextManager {
     });
     const atlasBudget = l1Budget - utf8Bytes(baseText) - 40;
     let atlasSnapshot = "";
-    if (atlasBudget >= 200) {
+    if (!this.filesystemOnly && atlasBudget >= 200) {
       if (opts.atlasSnapshot !== undefined) {
         atlasSnapshot = clipAtlasToBudget(opts.atlasSnapshot.trim(), atlasBudget);
       } else {
@@ -305,7 +305,7 @@ export class ContextManager {
     if (!cleanTarget) throw new Error("focus target cannot be empty.");
 
     const spec = parseReadSpec(cleanTarget);
-    const txId =
+    const txId = this.filesystemOnly ? 0 :
       spec.lineStart !== undefined
         ? this.sync.ensureFreshForPaths([spec.path])
         : this.sync.ensureSynced();
@@ -316,7 +316,17 @@ export class ContextManager {
     let lineEnd: number;
     let contentHash: string;
 
-    if (spec.lineStart !== undefined) {
+    if (this.filesystemOnly) {
+      if (spec.symbolFilter) throw new Error("Filesystem mode requires file or line ranges");
+      const disk = realpathSync(join(this.projectRoot, spec.path));
+      const rel = relative(realpathSync(this.projectRoot), disk);
+      if (!rel || rel.startsWith("..") || isAbsolute(rel)) throw new Error("Outside project");
+      resolvedPath = rel;
+      const lines = readFileSync(disk, "utf8").split(/\r?\n/);
+      lineStart = Math.min(lines.length, spec.lineStart ?? 1);
+      lineEnd = Math.min(lines.length, spec.lineEnd ?? lines.length);
+      contentHash = sha256(lines.slice(lineStart - 1, lineEnd).join("\n"));
+    } else if (spec.lineStart !== undefined) {
       const file = this.store.getFile(spec.path, txId);
       if (!file) throw new Error(`File not found in index: ${spec.path}`);
       resolvedPath = file.path;
@@ -401,10 +411,16 @@ export class ContextManager {
         currentLineEnd: sym.lineEnd,
       };
     }
+    if (this.filesystemOnly) {
+      const lines = readFileSync(diskPath, "utf8").split(/\r?\n/);
+      const end = parseReadSpec(item.target).lineStart ? item.lineEnd : lines.length;
+      const hash = sha256(lines.slice(item.lineStart - 1, end).join("\n"));
+      return { stale: hash !== item.contentHash, deleted: false, currentHash: hash, currentLineEnd: end };
+    }
     const file = this.store.getFile(item.path, txId);
     if (!file) return { stale: true, deleted: true };
     if (parseReadSpec(item.target).lineStart === undefined) {
-      return { stale: file.fileHash !== item.contentHash, deleted: false, currentHash: file.fileHash };
+      return { stale: file.fileHash !== item.contentHash, deleted: false, currentHash: file.fileHash, currentLineEnd: file.lineCount };
     }
     const allLines = readFileSync(diskPath, "utf-8").split(/\r?\n/);
     const sliceText = allLines.slice(item.lineStart - 1, Math.min(allLines.length, item.lineEnd)).join("\n");
@@ -428,7 +444,7 @@ export class ContextManager {
       };
     }
 
-    const txId = this.sync.ensureSynced();
+    const txId = this.filesystemOnly ? 0 : this.sync.ensureSynced();
     const entries = this.store.listContextEntries(this.sessionId);
     const evicted = this.store.listWorkingSet(this.sessionId, "evicted");
     const observations = this.store.listObservations(this.sessionId, 20);
@@ -440,13 +456,14 @@ export class ContextManager {
     const rejected = entries.filter((e) => e.kind === "rejected" && e.status === "active");
 
     const lines: string[] = [];
-    if (decisions.length > 0) {
-      lines.push("## Decisions");
-      for (const e of decisions) lines.push(`- [#${e.entryId}] ${e.content}`);
-    }
     if (constraints.length > 0) {
       lines.push("## Constraints");
       for (const e of constraints) lines.push(`- [#${e.entryId}] ${e.content}`);
+    }
+    const constraintBytes = utf8Bytes(lines.join("\n"));
+    if (decisions.length > 0) {
+      lines.push("## Decisions");
+      for (const e of decisions) lines.push(`- [#${e.entryId}] ${e.content}`);
     }
     if (activeSubtasks.length > 0 || doneSubtasks.length > 0) {
       lines.push("## Subtasks");
@@ -482,7 +499,11 @@ export class ContextManager {
     // Account for the L2 header line inside l2Budget.
     const headerReserve = utf8Bytes(`[L2: checkpoint turn=${state.turnCount} tx:${txId}]\n`);
     const bodyBudget = Math.max(256, state.l2Budget - headerReserve);
-    const body = truncateLinesToBudget(lines, bodyBudget, "... [checkpoint trimmed to L2 budget]").text;
+    const trailer = "... [checkpoint trimmed to L2 budget]";
+    if (constraintBytes && constraintBytes + utf8Bytes(trailer) + 2 > bodyBudget) {
+      throw new Error("Active constraints exceed checkpoint budget. Increase L2 or consolidate constraints.");
+    }
+    const body = truncateLinesToBudget(lines, bodyBudget, trailer).text;
 
     this.store.updateContextCheckpoint(this.sessionId, body, state.turnCount, txId);
     return {
@@ -501,7 +522,7 @@ export class ContextManager {
       state = this.requireState();
     }
 
-    const txId = this.sync.ensureSynced();
+    const txId = this.filesystemOnly ? 0 : this.sync.ensureSynced();
     let checkpointedThisBuild = false;
     const interval = opts?.checkpointInterval ?? DEFAULT_CHECKPOINT_INTERVAL;
     if (opts?.forceCheckpoint || (state.turnCount - state.checkpointTurn >= interval && state.turnCount > state.checkpointTurn)) {
@@ -529,7 +550,7 @@ export class ContextManager {
     if (deltaEntries.length > 0) {
       l3Lines.push("", "## Updates Since Checkpoint");
       for (const e of deltaEntries) {
-        const tag = e.status === "done" ? `${e.kind}:done` : e.kind;
+        const tag = e.status === "active" ? e.kind : `${e.kind}:${e.status}`;
         l3Lines.push(`- [${tag} #${e.entryId}] ${e.content}`);
       }
     }
@@ -630,6 +651,12 @@ export class ContextManager {
         continue;
       }
       const fresh = this.checkItemFreshness(item, txId);
+      if (fresh.deleted) {
+        const notice = `### ${item.target} [symbol removed or renamed since focus; resolve again]`;
+        sourceSections.push(notice);
+        l3Used += utf8Bytes(notice) + 2;
+        continue;
+      }
       const allLines = readFileSync(diskPath, "utf-8").split(/\r?\n/);
       const liveStart = fresh.currentLineStart ?? item.lineStart;
       const liveEnd = fresh.currentLineEnd ?? item.lineEnd;

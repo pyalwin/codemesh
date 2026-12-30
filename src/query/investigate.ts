@@ -670,7 +670,8 @@ function runSingleInvestigate(
     unresolvedCalls.length > 0 ||
     (debugPaths !== undefined && debugPaths.length > 0);
   if (input.sessionId && !isPinned && hasMetadata) {
-    const metaHash = computeMetadataHash({ outgoing, incoming, relevantTests, unresolvedCalls, debugPaths });
+    // A larger compact response may expose metadata clipped in a smaller one.
+    const metaHash = String(maxBudget) + ":" + computeMetadataHash({ outgoing, incoming, relevantTests, unresolvedCalls, debugPaths });
     const prevMeta = store.getInvestigateMeta(input.sessionId, rootId, intent);
     if (prevMeta && prevMeta.metadataHash === metaHash) {
       metadataStatus = "unchanged_in_session";

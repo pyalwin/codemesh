@@ -87,11 +87,12 @@ export interface BuiltContext {
     };
 }
 export declare class ContextManager {
+    private readonly filesystemOnly;
     readonly sessionId: string;
     private readonly store;
     private readonly sync;
     private readonly projectRoot;
-    constructor(store: CodeMeshStore, sync: SyncEngine, projectRoot: string, sessionId: string);
+    constructor(store: CodeMeshStore, sync: SyncEngine, projectRoot: string, sessionId: string, filesystemOnly?: boolean);
     private requireState;
     getState(): ContextStateRecord | null;
     init(opts: ContextInitOptions): ContextStateRecord;

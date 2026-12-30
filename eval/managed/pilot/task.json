@@ -1,0 +1,9 @@
+[
+  {
+    "name": "teardown",
+    "source": "pytest",
+    "hidden": "hidden",
+    "grade": "./pt -q errors.py testing/test_runner.py::TestSetupState",
+    "prompt": "Repair the pytest 8.4.2 regression in SetupState.teardown_exact. When multiple pytest.fail finalizers run, older finalizers can be skipped. Preserve exception ordering in registration order and propagate interrupts. Inspect the implementation, make a minimal fix, run ./pt -q testing/test_runner.py::TestSetupState and report. Edit only source. The checkout has a preconfigured ./pt launcher. Work efficiently within 8 decisions."
+  }
+]
