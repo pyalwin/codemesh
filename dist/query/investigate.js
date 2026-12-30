@@ -3,16 +3,54 @@
  * for a symbol or file.
  *
  * Designed specifically for frontier reasoning models (as well as smaller models):
- * combines exact line-numbered source (deduplicated via the MVCC `read_ledger`
- * when `sessionId` is supplied), resolved dependencies with every callsite and
- * enclosing control-flow condition, incoming callers, relevant regression tests,
- * and explicitly unresolved dynamic/callback calls — all within one strict budget.
+ * - Computes exact unread line intervals against the MVCC `read_ledger` and fits
+ *   source lines strictly within the post-metadata byte budget BEFORE recording
+ *   delivery, so clipped lines are never falsely marked as delivered.
+ * - Adapts evidence selection, ranking, and section budgets to `--intent`
+ *   (`modify` | `understand` | `debug`).
+ * - Surfaces resolved dependencies with all callsites & enclosing conditions,
+ *   incoming callers, exception/cleanup paths (`debug`), multi-signal relevant
+ *   regression tests, and explicitly unresolved dynamic/callback calls.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isTestPath } from "../indexer/call-binder.js";
 import { computeCasKey } from "../indexer/parser.js";
 import { queryGraph, resolveGraphTarget } from "./graph.js";
+export function getIntentProfile(intent) {
+    if (intent === "understand") {
+        return {
+            defaultDepth: 2,
+            maxTests: 3,
+            outgoingShare: 0.34,
+            incomingShare: 0.12,
+            testsShare: 0.06,
+            unresolvedShare: 0.08,
+            debugPathsShare: 0,
+        };
+    }
+    if (intent === "debug") {
+        return {
+            defaultDepth: 1,
+            maxTests: 8,
+            outgoingShare: 0.2,
+            incomingShare: 0.12,
+            testsShare: 0.22,
+            unresolvedShare: 0.1,
+            debugPathsShare: 0.14,
+        };
+    }
+    // modify (default)
+    return {
+        defaultDepth: 1,
+        maxTests: 8,
+        outgoingShare: 0.22,
+        incomingShare: 0.2,
+        testsShare: 0.18,
+        unresolvedShare: 0.08,
+        debugPathsShare: 0,
+    };
+}
 const NOISE_UNRESOLVED = new Set([
     "len", "str", "int", "float", "bool", "list", "dict", "set", "tuple", "isinstance",
     "issubclass", "hasattr", "getattr", "setattr", "super", "type", "print", "range",
@@ -29,33 +67,146 @@ const NOISE_UNRESOLVED = new Set([
     "Promise", "Array", "Object", "Map", "Set", "Number", "String", "Boolean", "Date",
     "RegExp", "JSON", "Math", "Buffer",
 ]);
-function extractLineSlice(projectRoot, relPath, language, expectedHash, isPinned, lineStart, lineEnd, maxLines) {
-    let bytes;
-    try {
-        bytes = readFileSync(join(projectRoot, relPath));
+const DEBUG_TEST_SIGNAL = /(fail|error|exception|group|multiple|teardown|cleanup|retry|interrupt|crash|panic|edge|recover|finaliz)/i;
+/** Subtract a set of delivered `[start, end]` inclusive intervals from `[rangeStart, rangeEnd]`. */
+export function subtractIntervals(range, delivered) {
+    let remaining = range[0] <= range[1] ? [range] : [];
+    for (const [ds, de] of delivered) {
+        const next = [];
+        for (const [rs, re] of remaining) {
+            if (de < rs || ds > re) {
+                next.push([rs, re]);
+            }
+            else {
+                if (ds > rs)
+                    next.push([rs, ds - 1]);
+                if (de < re)
+                    next.push([de + 1, re]);
+            }
+        }
+        remaining = next;
+        if (remaining.length === 0)
+            break;
     }
-    catch {
-        return { error: "file unreadable on disk" };
+    return remaining;
+}
+/** Merge overlapping/adjacent inclusive line intervals without mutating input tuples. */
+function mergeIntervals(intervals) {
+    if (intervals.length === 0)
+        return [];
+    const sorted = intervals
+        .map(([s, e]) => [s, e])
+        .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const out = [[sorted[0][0], sorted[0][1]]];
+    for (let i = 1; i < sorted.length; i++) {
+        const last = out[out.length - 1];
+        const cur = sorted[i];
+        if (cur[0] <= last[1] + 1) {
+            last[1] = Math.max(last[1], cur[1]);
+        }
+        else {
+            out.push([cur[0], cur[1]]);
+        }
     }
-    if (isPinned && computeCasKey(language, bytes) !== expectedHash) {
-        return { error: "file content on disk differs from pinned snapshot hash" };
+    return out;
+}
+function groupContiguousLines(lines) {
+    if (lines.length === 0)
+        return [];
+    const ranges = [];
+    let start = lines[0].line;
+    let prev = lines[0].line;
+    for (let i = 1; i < lines.length; i++) {
+        if (lines[i].line === prev + 1) {
+            prev = lines[i].line;
+        }
+        else {
+            ranges.push([start, prev]);
+            start = lines[i].line;
+            prev = lines[i].line;
+        }
     }
-    const allLines = bytes.toString("utf-8").split("\n");
+    ranges.push([start, prev]);
+    return ranges;
+}
+function extractDebugPaths(allLines, lineStart, lineEnd) {
+    const entries = [];
     const startIdx = Math.max(0, lineStart - 1);
     const endIdx = Math.min(allLines.length, lineEnd);
-    const totalRequested = Math.max(0, endIdx - startIdx);
-    const take = Math.min(totalRequested, maxLines);
-    const out = [];
-    for (let i = 0; i < take; i++) {
-        out.push({ line: startIdx + i + 1, text: allLines[startIdx + i] });
+    for (let i = startIdx; i < endIdx; i++) {
+        const trimmed = allLines[i].trim();
+        if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//"))
+            continue;
+        let kind = null;
+        if (/^(finally\b|defer\b)|\b(teardown|cleanup|finaliz\w*)\s*\(/.test(trimmed)) {
+            kind = "cleanup";
+        }
+        else if (/^(except\b|catch\b|try\s*[:{])/.test(trimmed)) {
+            kind = "handler";
+        }
+        else if (/^(raise\b|throw\b|panic\s*\()|\b(BaseExceptionGroup|ExceptionGroup|Err\()/.test(trimmed)) {
+            kind = "error";
+        }
+        if (kind) {
+            entries.push({ line: i + 1, kind, text: trimmed.slice(0, 100) });
+            if (entries.length >= 10)
+                break;
+        }
     }
-    return { lines: out, truncatedLines: Math.max(0, totalRequested - take) };
+    return entries;
+}
+function hasDebugCondition(hop) {
+    return (hop.callsites ?? []).some((s) => Boolean(s.condition && /(except|catch|finally|if\b|else|elif)/i.test(s.condition)));
+}
+function tokenizeIdent(raw) {
+    return [
+        ...new Set(raw
+            .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+            .toLowerCase()
+            .split(/[^a-z0-9]+/)
+            .filter((t) => t.length >= 3 && !["def", "get", "set", "run", "test", "src", "self"].includes(t))),
+    ];
+}
+/**
+ * Estimate exact UTF-8 byte cost of formatted non-source sections (header + clipped metadata)
+ * matching `formatInvestigate` so `queryInvestigate` delivers ONLY source lines that 100%
+ * survive final formatting without subsequent clipping.
+ */
+function estimateMetadataBytes(out, maxBudget) {
+    const profile = getIntentProfile(out.intent);
+    const headerLines = [
+        `[tx:${out.txId}] investigate ${out.root.kind} ${out.root.name} (${out.root.path}:L${out.root.lineStart}-${out.root.lineEnd}) [intent:${out.intent}${out.overloadsSkipped ? `; ${out.overloadsSkipped} overload stubs skipped` : ""}]`,
+    ];
+    if (out.root.signature)
+        headerLines.push(`  sig: ${out.root.signature}`);
+    if (out.root.doc)
+        headerLines.push(`  doc: ${out.root.doc}`);
+    for (const n of out.root.notes)
+        headerLines.push(`  [note:${n.noteId} ${n.status}] ${n.content}`);
+    const headerBytes = Buffer.byteLength(headerLines.join("\n"), "utf-8");
+    const availAfterHeader = Math.max(256, maxBudget - headerBytes - 48);
+    const estimateSection = (lineCount, approxBytesPerLine, maxShare) => {
+        if (lineCount === 0 || maxShare <= 0)
+            return 0;
+        const cap = Math.max(160, Math.floor(availAfterHeader * maxShare));
+        const est = 48 + lineCount * approxBytesPerLine;
+        return Math.min(cap, est) + 4;
+    };
+    // Use exact line estimates slightly conservatively (+16B safety margin) so formatInvestigate never clips source
+    const metaReserved = estimateSection(out.debugPaths?.length ?? 0, 72, profile.debugPathsShare) +
+        estimateSection(out.outgoing.length, 110, profile.outgoingShare) +
+        estimateSection(out.incoming.length, 110, profile.incomingShare) +
+        estimateSection(out.relevantTests.length, 82, profile.testsShare) +
+        estimateSection(out.unresolvedCalls.length, 72, profile.unresolvedShare);
+    return headerBytes + metaReserved + 64;
 }
 export function queryInvestigate(store, sync, projectRoot, input) {
     const isPinned = input.asOfTx !== undefined;
     const txId = isPinned ? input.asOfTx : sync.ensureSynced();
     const intent = input.intent ?? "modify";
-    const depth = Math.max(1, Math.min(2, input.depth ?? 1));
+    const profile = getIntentProfile(intent);
+    const maxBudget = Math.max(512, Math.min(65536, input.budget ?? input.maxBytes ?? 4096));
+    const depth = Math.max(1, Math.min(2, input.depth ?? profile.defaultDepth));
     if (input.sessionId)
         store.touchSession(input.sessionId, txId);
     const resolved = resolveGraphTarget(store, input.target, txId, true);
@@ -65,6 +216,7 @@ export function queryInvestigate(store, sync, projectRoot, input) {
             status: "not_found",
             target: input.target,
             intent,
+            budget: maxBudget,
             outgoing: [],
             incoming: [],
             relevantTests: [],
@@ -77,6 +229,7 @@ export function queryInvestigate(store, sync, projectRoot, input) {
             status: "ambiguous",
             target: input.target,
             intent,
+            budget: maxBudget,
             ambiguousCandidates: resolved.candidates.slice(0, 12).map((s) => ({
                 id: s.id,
                 path: s.path,
@@ -97,73 +250,28 @@ export function queryInvestigate(store, sync, projectRoot, input) {
     const lineStart = resolved.kind === "file" ? 1 : resolved.sym.lineStart;
     const lineEnd = resolved.kind === "file" ? Math.min(resolved.file.lineCount, 120) : resolved.sym.lineEnd;
     const notes = store.listResolvedNotes({ targetId: rootId, asOfTx: txId });
-    // 1. Source extraction + MVCC session read_ledger deduplication
-    let source;
-    if (fileRec) {
-        const targetBodyHash = resolved.kind === "symbol" ? resolved.sym.bodyHash : fileRec.fileHash;
-        const ledger = input.sessionId ? store.getReadLedger(input.sessionId) : [];
-        const priorForFile = ledger.filter((r) => r.path === rootPath);
-        const exactFreshPrior = priorForFile.find((r) => (r.bodyHash === targetBodyHash || r.bodyHash === fileRec.fileHash) &&
-            r.lineStart <= lineStart &&
-            r.lineEnd >= lineEnd);
-        const olderModifiedPrior = !exactFreshPrior
-            ? priorForFile.find((r) => r.lineStart <= lineEnd && r.lineEnd >= lineStart)
-            : undefined;
-        if (exactFreshPrior) {
-            source = {
-                status: "unchanged_in_session",
-                path: rootPath,
-                lineStart,
-                lineEnd,
-                totalLines: Math.max(0, lineEnd - lineStart + 1),
-                fileHash: targetBodyHash.slice(0, 8),
-                previousTxId: exactFreshPrior.txId,
-                note: `unchanged since delivered at tx:${exactFreshPrior.txId} in session ${input.sessionId}`,
-            };
+    const rootObj = resolved.kind === "file"
+        ? {
+            id: rootId,
+            path: resolved.file.path,
+            name: resolved.file.path,
+            kind: "file",
+            lineStart,
+            lineEnd,
+            notes,
         }
-        else {
-            const budget = input.budget ?? input.maxBytes ?? 4096;
-            // Estimate generous line cap from budget (~36 bytes/line average; formatter enforces exact UTF-8 budget)
-            const maxSourceLines = Math.max(25, Math.min(250, Math.floor((budget * 0.65) / 36)));
-            const sliced = extractLineSlice(projectRoot, rootPath, fileRec.language, fileRec.fileHash, isPinned, lineStart, lineEnd, maxSourceLines);
-            if ("error" in sliced) {
-                source = {
-                    status: "unavailable",
-                    path: rootPath,
-                    lineStart,
-                    lineEnd,
-                    totalLines: Math.max(0, lineEnd - lineStart + 1),
-                    fileHash: targetBodyHash.slice(0, 8),
-                    note: sliced.error,
-                };
-            }
-            else {
-                const deliveredEnd = sliced.lines.length > 0 ? sliced.lines[sliced.lines.length - 1].line : lineEnd;
-                source = {
-                    status: olderModifiedPrior ? "modified_since_session" : "fresh",
-                    path: rootPath,
-                    lineStart,
-                    lineEnd,
-                    totalLines: Math.max(0, lineEnd - lineStart + 1),
-                    fileHash: targetBodyHash.slice(0, 8),
-                    ...(olderModifiedPrior ? { previousTxId: olderModifiedPrior.txId } : {}),
-                    lines: sliced.lines,
-                    ...(sliced.truncatedLines > 0 ? { truncatedLines: sliced.truncatedLines } : {}),
-                };
-                if (input.sessionId && !isPinned) {
-                    store.recordRead({
-                        sessionId: input.sessionId,
-                        path: rootPath,
-                        lineStart,
-                        lineEnd: deliveredEnd,
-                        bodyHash: targetBodyHash,
-                        txId,
-                    });
-                }
-            }
-        }
-    }
-    // 2. Production-first dependency graph (no speculative BFS expansion)
+        : {
+            id: rootId,
+            path: resolved.sym.path,
+            name: resolved.sym.name,
+            kind: resolved.sym.kind,
+            lineStart: resolved.sym.lineStart,
+            lineEnd: resolved.sym.lineEnd,
+            signature: resolved.sym.signature,
+            doc: resolved.sym.doc,
+            notes,
+        };
+    // 1. Production-first dependency graph (no speculative BFS expansion)
     const graphOut = queryGraph(store, sync, {
         target: rootId,
         direction: "both",
@@ -172,60 +280,128 @@ export function queryInvestigate(store, sync, projectRoot, input) {
         expandInferred: false,
         asOfTx: txId,
     });
-    // Keep resolved dependencies first; drop speculative inferred noise unless it's depth 1
-    const outgoing = graphOut.outgoing.filter((h) => h.confidence === "resolved" || h.depth === 1);
-    const incoming = graphOut.incoming.filter((h) => h.confidence === "resolved" || h.depth === 1);
-    // 3. Relevant existing regression tests (direct test callers + co-changed test files)
+    let outgoing = graphOut.outgoing.filter((h) => h.confidence === "resolved" || h.depth === 1);
+    let incoming = graphOut.incoming.filter((h) => h.confidence === "resolved" || h.depth === 1);
+    if (intent === "debug") {
+        // Prioritize conditional / exception / cleanup hops first for debugging
+        const debugSort = (a, b) => {
+            if (a.depth !== b.depth)
+                return a.depth - b.depth;
+            const aDbg = hasDebugCondition(a) ? 0 : 1;
+            const bDbg = hasDebugCondition(b) ? 0 : 1;
+            if (aDbg !== bDbg)
+                return aDbg - bDbg;
+            return (a.callLine ?? 0) - (b.callLine ?? 0);
+        };
+        outgoing = [...outgoing].sort(debugSort);
+        incoming = [...incoming].sort(debugSort);
+    }
+    // 2. Multi-signal relevant regression test discovery (direct callers + 2-hop callers + FTS test symbols + co-changes)
     const relevantTests = [];
-    const seenTestKeys = new Set();
     if (!isTestPath(rootPath)) {
-        const incomingEdges = store.getEdges({ asOfTx: txId, toId: rootId, types: ["calls", "extends"] });
-        const testCallEdges = incomingEdges
-            .filter((e) => isTestPath(e.fromPath))
-            .sort((a, b) => {
-            if (a.confidence !== b.confidence)
-                return a.confidence === "resolved" ? -1 : 1;
-            return a.fromPath.localeCompare(b.fromPath) || a.id.localeCompare(b.id);
-        });
-        for (const e of testCallEdges) {
-            if (relevantTests.length >= 6)
-                break;
-            const sym = e.fromId.startsWith("symbol:") ? store.getSymbolById(e.fromId, txId) : null;
-            const key = `${e.fromPath}:${sym?.name ?? ""}`;
-            if (seenTestKeys.has(key))
+        const targetTokens = tokenizeIdent(`${rootObj.name} ${rootPath.split("/").pop()?.replace(/\.[^.]+$/, "") ?? ""}`);
+        const candidates = [];
+        const seenKeys = new Set();
+        const addCandidate = (t, tier) => {
+            const key = `${t.path}:${t.name ?? ""}`;
+            if (seenKeys.has(key))
+                return;
+            seenKeys.add(key);
+            const pathLower = t.path.toLowerCase();
+            const nameLower = (t.name ?? "").toLowerCase();
+            let score = 0;
+            for (const tok of targetTokens) {
+                if (nameLower.includes(tok))
+                    score += 4;
+                else if (pathLower.includes(tok))
+                    score += 2;
+            }
+            const nameDebugHits = (nameLower.match(new RegExp(DEBUG_TEST_SIGNAL.source, "gi")) ?? []).length;
+            if (nameDebugHits > 0) {
+                score += (intent === "debug" ? 6 : 2) * Math.min(3, nameDebugHits);
+            }
+            else if (DEBUG_TEST_SIGNAL.test(pathLower)) {
+                score += intent === "debug" ? 2 : 1;
+            }
+            if (t.confidence === "resolved")
+                score += 2;
+            candidates.push({ ...t, tier, score });
+        };
+        // Tier 0: Direct test callers of rootId
+        const directIncoming = store.getEdges({ asOfTx: txId, toId: rootId, types: ["calls", "extends"] });
+        for (const e of directIncoming) {
+            if (!isTestPath(e.fromPath))
                 continue;
-            seenTestKeys.add(key);
+            const sym = e.fromId.startsWith("symbol:") ? store.getSymbolById(e.fromId, txId) : null;
             const callsites = Array.isArray(e.data?.callsites) ? e.data.callsites : undefined;
-            relevantTests.push({
+            addCandidate({
                 path: e.fromPath,
                 ...(sym ? { name: sym.name, lineStart: sym.lineStart, lineEnd: sym.lineEnd } : {}),
                 callLine: callsites?.[0]?.line ?? (typeof e.data?.line === "number" ? e.data.line : undefined),
                 reason: "calls",
                 confidence: e.confidence,
-            });
+            }, 0);
         }
+        // Tier 1: 2-hop test callers via direct production callers of rootId
+        const prodCallers = incoming.filter((h) => h.depth === 1 && !isTestPath(h.path)).slice(0, 6);
+        for (const caller of prodCallers) {
+            const callerTests = store.getEdges({ asOfTx: txId, toId: caller.nodeId, types: ["calls"] });
+            for (const e of callerTests) {
+                if (!isTestPath(e.fromPath))
+                    continue;
+                const sym = e.fromId.startsWith("symbol:") ? store.getSymbolById(e.fromId, txId) : null;
+                addCandidate({
+                    path: e.fromPath,
+                    ...(sym ? { name: sym.name, lineStart: sym.lineStart, lineEnd: sym.lineEnd } : {}),
+                    callLine: typeof e.data?.line === "number" ? e.data.line : undefined,
+                    reason: "indirect_call",
+                    confidence: e.confidence,
+                }, 1);
+            }
+        }
+        // Tier 2: Test symbols in FTS matching target name tokens (catches e.g. `test_teardown_multiple_failures`)
+        const leafTokens = tokenizeIdent(rootObj.name.split(".").pop() ?? rootObj.name);
+        if (leafTokens.length > 0) {
+            const ftsQuery = leafTokens.slice(0, 3).join(" ");
+            for (const hit of store.searchFts(ftsQuery, { asOfTx: txId, limit: 30 })) {
+                if (!isTestPath(hit.symbol.path))
+                    continue;
+                addCandidate({
+                    path: hit.symbol.path,
+                    name: hit.symbol.name,
+                    lineStart: hit.symbol.lineStart,
+                    lineEnd: hit.symbol.lineEnd,
+                    reason: "fts_match",
+                }, 2);
+            }
+        }
+        // Tier 3: Git co-changed test files
         for (const co of graphOut.coChanges) {
-            if (relevantTests.length >= 8)
-                break;
             if (!isTestPath(co.path))
                 continue;
-            if (relevantTests.some((t) => t.path === co.path))
-                continue;
-            relevantTests.push({
-                path: co.path,
-                reason: "co_change",
-                confidence: co.confidence,
-            });
+            addCandidate({ path: co.path, reason: "co_change", confidence: co.confidence }, 3);
+        }
+        candidates.sort((a, b) => {
+            if (intent === "debug" && b.score !== a.score)
+                return b.score - a.score;
+            if (a.tier !== b.tier)
+                return a.tier - b.tier;
+            if (b.score !== a.score)
+                return b.score - a.score;
+            return a.path.localeCompare(b.path) || (a.lineStart ?? 0) - (b.lineStart ?? 0);
+        });
+        for (const c of candidates.slice(0, profile.maxTests)) {
+            const { tier: _t, score: _s, ...info } = c;
+            relevantTests.push(info);
         }
     }
-    // 4. Explicitly unresolved calls inside the target (so the agent knows the exact static boundary)
+    // 3. Explicitly unresolved calls inside the target
     const unresolvedCalls = [];
     if (fileRec) {
         const cas = store.getCasFile(fileRec.fileHash);
         if (cas) {
             const targetSymName = resolved.kind === "symbol" ? resolved.sym.name : null;
             const rawCalls = cas.calls.filter((c) => targetSymName ? c.callerQualifiedName === targetSymName : c.callerQualifiedName === null);
-            // Collect every (line, targetLeaf) accounted for by an outgoing edge from rootId
             const resolvedLineCallee = new Set();
             for (const e of store.getEdges({ asOfTx: txId, fromId: rootId, types: ["calls"] })) {
                 const targetLeaf = e.toId.split(":").pop()?.split(".").pop()?.replace(/@#\d+$/, "") ?? "";
@@ -265,34 +441,151 @@ export function queryInvestigate(store, sync, projectRoot, input) {
             }
         }
     }
+    // 4. Budget-exact source delivery + interval-based MVCC session read_ledger deduplication
+    let source;
+    let debugPaths;
+    if (fileRec) {
+        const targetBodyHash = resolved.kind === "symbol" ? resolved.sym.bodyHash : fileRec.fileHash;
+        let diskAllLines = null;
+        let diskError = null;
+        try {
+            const bytes = readFileSync(join(projectRoot, rootPath));
+            if (isPinned && computeCasKey(fileRec.language, bytes) !== fileRec.fileHash) {
+                diskError = "file content on disk differs from pinned snapshot hash";
+            }
+            else {
+                diskAllLines = bytes.toString("utf-8").split("\n");
+            }
+        }
+        catch {
+            diskError = "file unreadable on disk";
+        }
+        if (intent === "debug" && diskAllLines) {
+            const dp = extractDebugPaths(diskAllLines, lineStart, lineEnd);
+            if (dp.length > 0)
+                debugPaths = dp;
+        }
+        const ledger = input.sessionId ? store.getReadLedger(input.sessionId) : [];
+        const priorForFile = ledger.filter((r) => r.path === rootPath);
+        const freshPriorEntries = priorForFile.filter((r) => r.bodyHash === targetBodyHash || r.bodyHash === fileRec.fileHash);
+        const alreadyDelivered = mergeIntervals(freshPriorEntries
+            .map((r) => [Math.max(lineStart, r.lineStart), Math.min(lineEnd, r.lineEnd)])
+            .filter(([s, e]) => s <= e));
+        const missingRanges = subtractIntervals([lineStart, lineEnd], alreadyDelivered);
+        const latestFreshTx = freshPriorEntries.length > 0 ? Math.max(...freshPriorEntries.map((r) => r.txId)) : undefined;
+        const olderModifiedPrior = freshPriorEntries.length === 0
+            ? priorForFile.find((r) => r.lineStart <= lineEnd && r.lineEnd >= lineStart)
+            : undefined;
+        if (missingRanges.length === 0) {
+            source = {
+                status: "unchanged_in_session",
+                path: rootPath,
+                lineStart,
+                lineEnd,
+                totalLines: Math.max(0, lineEnd - lineStart + 1),
+                fileHash: targetBodyHash.slice(0, 8),
+                previousTxId: latestFreshTx,
+                alreadyDeliveredRanges: alreadyDelivered,
+                note: `unchanged since delivered at tx:${latestFreshTx ?? "?"} in session ${input.sessionId}`,
+            };
+        }
+        else if (diskError || !diskAllLines) {
+            source = {
+                status: "unavailable",
+                path: rootPath,
+                lineStart,
+                lineEnd,
+                totalLines: Math.max(0, lineEnd - lineStart + 1),
+                fileHash: targetBodyHash.slice(0, 8),
+                note: diskError ?? "file unreadable on disk",
+            };
+        }
+        else {
+            // Compute exact UTF-8 byte budget available for source lines AFTER header + metadata sections
+            const reservedNonSource = estimateMetadataBytes({
+                txId,
+                intent,
+                overloadsSkipped: resolved.kind === "symbol" ? resolved.overloadsSkipped : undefined,
+                root: rootObj,
+                debugPaths,
+                outgoing,
+                incoming,
+                relevantTests,
+                unresolvedCalls,
+            }, maxBudget);
+            const sourceByteBudget = Math.max(256, maxBudget - reservedNonSource);
+            const sourceHeaderReserve = 140; // `# Source (...)` header + optional partial/trailer notice
+            const lineByteBudget = Math.max(120, sourceByteBudget - sourceHeaderReserve);
+            const deliveredLines = [];
+            let bytesUsed = 0;
+            let hitBudget = false;
+            for (const [ms, me] of missingRanges) {
+                const clampedEnd = Math.min(diskAllLines.length, me);
+                for (let ln = Math.max(1, ms); ln <= clampedEnd; ln++) {
+                    const text = diskAllLines[ln - 1];
+                    const formattedLineBytes = Buffer.byteLength(`L${ln}: ${text}`, "utf-8") + 1;
+                    if (deliveredLines.length > 0 && bytesUsed + formattedLineBytes > lineByteBudget) {
+                        hitBudget = true;
+                        break;
+                    }
+                    deliveredLines.push({ line: ln, text });
+                    bytesUsed += formattedLineBytes;
+                }
+                if (hitBudget)
+                    break;
+            }
+            const deliveredRanges = groupContiguousLines(deliveredLines);
+            const allNowDelivered = mergeIntervals([...alreadyDelivered, ...deliveredRanges]);
+            const remainingRanges = subtractIntervals([lineStart, lineEnd], allNowDelivered);
+            const remainingLineCount = remainingRanges.reduce((sum, [s, e]) => sum + (e - s + 1), 0);
+            const status = alreadyDelivered.length > 0
+                ? "partial_in_session"
+                : olderModifiedPrior
+                    ? "modified_since_session"
+                    : "fresh";
+            source = {
+                status,
+                path: rootPath,
+                lineStart,
+                lineEnd,
+                totalLines: Math.max(0, lineEnd - lineStart + 1),
+                fileHash: targetBodyHash.slice(0, 8),
+                ...(latestFreshTx !== undefined
+                    ? { previousTxId: latestFreshTx }
+                    : olderModifiedPrior
+                        ? { previousTxId: olderModifiedPrior.txId }
+                        : {}),
+                ...(alreadyDelivered.length > 0 ? { alreadyDeliveredRanges: alreadyDelivered } : {}),
+                ...(deliveredRanges.length > 0 ? { deliveredRanges } : {}),
+                ...(remainingRanges.length > 0 ? { remainingRanges } : {}),
+                lines: deliveredLines,
+                ...(remainingLineCount > 0 ? { truncatedLines: remainingLineCount } : {}),
+            };
+            // Record ONLY the exact contiguous ranges that ACTUALLY survived the final byte budget!
+            if (input.sessionId && !isPinned && deliveredRanges.length > 0) {
+                for (const [ds, de] of deliveredRanges) {
+                    store.recordRead({
+                        sessionId: input.sessionId,
+                        path: rootPath,
+                        lineStart: ds,
+                        lineEnd: de,
+                        bodyHash: targetBodyHash,
+                        txId,
+                    });
+                }
+            }
+        }
+    }
     return {
         txId,
         status: "ok",
         target: input.target,
         intent,
+        budget: maxBudget,
         ...(resolved.kind === "symbol" && resolved.overloadsSkipped ? { overloadsSkipped: resolved.overloadsSkipped } : {}),
-        root: resolved.kind === "file"
-            ? {
-                id: rootId,
-                path: resolved.file.path,
-                name: resolved.file.path,
-                kind: "file",
-                lineStart,
-                lineEnd,
-                notes,
-            }
-            : {
-                id: rootId,
-                path: resolved.sym.path,
-                name: resolved.sym.name,
-                kind: resolved.sym.kind,
-                lineStart: resolved.sym.lineStart,
-                lineEnd: resolved.sym.lineEnd,
-                signature: resolved.sym.signature,
-                doc: resolved.sym.doc,
-                notes,
-            },
+        root: rootObj,
         source,
+        ...(debugPaths && debugPaths.length > 0 ? { debugPaths } : {}),
         outgoing,
         incoming,
         relevantTests,

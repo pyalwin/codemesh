@@ -9,7 +9,7 @@
 import type { ResolvedNote, TxDiff } from "../engine/types.js";
 import type { AtlasOutput } from "../query/atlas.js";
 import type { GraphOutput } from "../query/graph.js";
-import type { InvestigateOutput } from "../query/investigate.js";
+import { getIntentProfile, type InvestigateOutput } from "../query/investigate.js";
 import type { LocateOutput } from "../query/locate.js";
 import type { ListNotesOutput, PinNoteOutput } from "../query/memory.js";
 import type { OutlineOutput } from "../query/outline.js";
@@ -326,8 +326,13 @@ export function formatGraph(out: GraphOutput, maxBytes?: number): string {
 
 // ─── 4b. Investigate (Source-Backed, Session-Deduplicated Dossier) ──
 
-export function formatInvestigate(out: InvestigateOutput, budget = 4096): string {
-  const maxBudget = Math.max(512, Math.min(65536, budget));
+function formatLineRanges(ranges?: Array<[number, number]>): string {
+  if (!ranges || ranges.length === 0) return "";
+  return ranges.map(([s, e]) => (s === e ? `L${s}` : `L${s}-${e}`)).join(", ");
+}
+
+export function formatInvestigate(out: InvestigateOutput, budget?: number): string {
+  const maxBudget = Math.max(512, Math.min(65536, budget ?? out.budget ?? 4096));
   if (out.status === "not_found") {
     return `[tx:${out.txId}] investigate "${out.target}" [NOT FOUND — use codemesh_locate to find exact symbol/path]`;
   }
@@ -339,6 +344,7 @@ export function formatInvestigate(out: InvestigateOutput, budget = 4096): string
     return enforceBudget(lines, maxBudget);
   }
 
+  const profile = getIntentProfile(out.intent);
   const r = out.root!;
   const hints: string[] = [`intent:${out.intent}`];
   if (out.overloadsSkipped) hints.push(`${out.overloadsSkipped} overload stub${out.overloadsSkipped === 1 ? "" : "s"} skipped`);
@@ -349,63 +355,9 @@ export function formatInvestigate(out: InvestigateOutput, budget = 4096): string
   if (r.doc) lines.push(`  doc: ${r.doc}`);
   for (const n of r.notes) lines.push(`  ${formatNoteTag(n)}`);
 
-  const usedBytes = (): number => Buffer.byteLength(lines.join("\n"), "utf-8");
-
-  // Build metadata sections first so we know how much exact budget to reserve for deps/tests/unresolved
-  // and how much remains for source lines (avoiding source starving behavioral deps!)
-  const metaSections: Array<{ title: string; body: string[]; maxShare: number }> = [];
-
-  if (out.outgoing.length > 0) {
-    const depLines: string[] = [];
-    appendHopTree(depLines, r.id, out.outgoing, "->");
-    metaSections.push({ title: "# Dependencies (outgoing callsites & conditions)", body: depLines, maxShare: 0.28 });
-  }
-
-  if (out.incoming.length > 0) {
-    const callerLines: string[] = [];
-    appendHopTree(callerLines, r.id, out.incoming, "<-");
-    metaSections.push({ title: "# Callers (impact)", body: callerLines, maxShare: 0.18 });
-  }
-
-  if (out.relevantTests.length > 0) {
-    const testLines: string[] = [];
-    for (const t of out.relevantTests) {
-      if (t.reason === "calls") {
-        const span = t.lineStart && t.lineEnd ? `:L${t.lineStart}-${t.lineEnd}` : "";
-        const at = t.callLine ? ` @L${t.callLine}` : "";
-        testLines.push(`  [test:${t.confidence}] ${t.path}${span}${t.name ? `  ${t.name}` : ""}${at}`);
-      } else {
-        testLines.push(`  [co_change:${t.confidence}] ${t.path}`);
-      }
-    }
-    metaSections.push({ title: "# Relevant Tests", body: testLines, maxShare: 0.12 });
-  }
-
-  if (out.unresolvedCalls.length > 0) {
-    const unresLines: string[] = [];
-    for (const u of out.unresolvedCalls) {
-      const cond = u.condition ? ` [${u.condition}]` : "";
-      unresLines.push(`  L${u.line}  ${u.expression}  (${u.reason})${cond}`);
-    }
-    metaSections.push({ title: "# Unresolved Calls (verify if relevant)", body: unresLines, maxShare: 0.12 });
-  }
-
-  const headerBytes = usedBytes();
-  const availAfterHeader = Math.max(256, maxBudget - headerBytes - 32);
-
-  // Reserve exact needed bytes for metadata sections (capped at their maxShare so source always gets >= 45%)
-  const clippedMeta: string[][] = [];
-  let metaReserved = 0;
-  for (const sec of metaSections) {
-    const secCap = Math.max(160, Math.floor(availAfterHeader * sec.maxShare));
-    const secLines = [sec.title, ...sec.body];
-    const clipped = clipLinesToBudget(secLines, secCap);
-    clippedMeta.push(clipped);
-    metaReserved += Buffer.byteLength(clipped.join("\n"), "utf-8") + 2;
-  }
-
-  // Source section receives ALL remaining budget after header + metadata!
-  const sourceBudget = Math.max(256, availAfterHeader - metaReserved);
+  // Emit `# Source` FIRST — `queryInvestigate` already sized `out.source.lines` strictly within
+  // the post-metadata byte budget before recording in `read_ledger`, so every delivered line
+  // survives intact without post-hoc clipping!
   if (out.source) {
     const src = out.source;
     if (src.status === "unchanged_in_session") {
@@ -418,20 +370,100 @@ export function formatInvestigate(out: InvestigateOutput, budget = 4096): string
       lines.push("", `# Source (${src.path}:L${src.lineStart}-${src.lineEnd}) [UNAVAILABLE: ${src.note ?? "unreadable"}]`);
     } else {
       const modTag = src.status === "modified_since_session" ? ` MODIFIED since tx:${src.previousTxId ?? "?"}` : "";
-      const srcLines: string[] = [`# Source (${src.path}:L${src.lineStart}-${src.lineEnd}, hash:${src.fileHash}${modTag})`];
+      lines.push("", `# Source (${src.path}:L${src.lineStart}-${src.lineEnd}, hash:${src.fileHash}${modTag})`);
+      if (src.status === "partial_in_session" && src.alreadyDeliveredRanges?.length) {
+        const prevStr = formatLineRanges(src.alreadyDeliveredRanges);
+        const nowStr = formatLineRanges(src.deliveredRanges);
+        lines.push(`  [${prevStr} already delivered in session; showing unread ${nowStr}]`);
+      }
       for (const l of src.lines ?? []) {
-        srcLines.push(`L${l.line}: ${l.text}`);
+        lines.push(`L${l.line}: ${l.text}`);
       }
       if (src.truncatedLines && src.truncatedLines > 0) {
-        srcLines.push(`  ... [${src.truncatedLines} more lines in target; increase --budget to see full body]`);
+        const remStr = formatLineRanges(src.remainingRanges);
+        const remTag = remStr ? ` (${remStr})` : "";
+        lines.push(
+          `  ... [${src.truncatedLines} unread line${src.truncatedLines === 1 ? "" : "s"} remaining${remTag}; re-run with same --session or higher --budget]`,
+        );
       }
-      const clippedSrc = clipLinesToBudget(srcLines, sourceBudget);
-      lines.push("", ...clippedSrc);
     }
   }
 
-  for (const secLines of clippedMeta) {
-    lines.push("", ...secLines);
+  // Build intent-prioritized metadata sections and fit them cleanly inside the remaining budget
+  const metaSections: Array<{ title: string; body: string[]; maxShare: number }> = [];
+
+  if (out.debugPaths && out.debugPaths.length > 0 && profile.debugPathsShare > 0) {
+    const dpLines = out.debugPaths.map((d) => `  L${d.line} [${d.kind}] ${d.text}`);
+    metaSections.push({ title: "# Exception & Cleanup Paths", body: dpLines, maxShare: profile.debugPathsShare });
+  }
+
+  if (out.outgoing.length > 0) {
+    const depLines: string[] = [];
+    appendHopTree(depLines, r.id, out.outgoing, "->");
+    metaSections.push({ title: "# Dependencies (outgoing callsites & conditions)", body: depLines, maxShare: profile.outgoingShare });
+  }
+
+  if (out.incoming.length > 0) {
+    const callerLines: string[] = [];
+    appendHopTree(callerLines, r.id, out.incoming, "<-");
+    metaSections.push({ title: "# Callers (impact)", body: callerLines, maxShare: profile.incomingShare });
+  }
+
+  if (out.relevantTests.length > 0) {
+    const testLines: string[] = [];
+    for (const t of out.relevantTests) {
+      if (t.reason === "calls" || t.reason === "indirect_call") {
+        const span = t.lineStart && t.lineEnd ? `:L${t.lineStart}-${t.lineEnd}` : "";
+        const at = t.callLine ? ` @L${t.callLine}` : "";
+        const tag = t.reason === "calls" ? `test:${t.confidence}` : `via-caller:${t.confidence}`;
+        testLines.push(`  [${tag}] ${t.path}${span}${t.name ? `  ${t.name}` : ""}${at}`);
+      } else if (t.reason === "fts_match") {
+        const span = t.lineStart && t.lineEnd ? `:L${t.lineStart}-${t.lineEnd}` : "";
+        testLines.push(`  [test:match] ${t.path}${span}${t.name ? `  ${t.name}` : ""}`);
+      } else {
+        testLines.push(`  [co_change:${t.confidence}] ${t.path}`);
+      }
+    }
+    metaSections.push({ title: "# Relevant Tests", body: testLines, maxShare: profile.testsShare });
+  }
+
+  if (out.unresolvedCalls.length > 0) {
+    const unresLines: string[] = [];
+    for (const u of out.unresolvedCalls) {
+      const cond = u.condition ? ` [${u.condition}]` : "";
+      unresLines.push(`  L${u.line}  ${u.expression}  (${u.reason})${cond}`);
+    }
+    metaSections.push({ title: "# Unresolved Calls (verify if relevant)", body: unresLines, maxShare: profile.unresolvedShare });
+  }
+
+  // Order metadata sections by intent priority
+  if (out.intent === "debug") {
+    // Debug: Exception/Cleanup Paths -> Relevant Tests -> Dependencies -> Unresolved -> Callers
+    const order = (t: string): number =>
+      t.includes("Exception") ? 0 : t.includes("Tests") ? 1 : t.includes("Dependencies") ? 2 : t.includes("Unresolved") ? 3 : 4;
+    metaSections.sort((a, b) => order(a.title) - order(b.title));
+  } else if (out.intent === "understand") {
+    // Understand: Dependencies -> Callers -> Unresolved -> Relevant Tests
+    const order = (t: string): number =>
+      t.includes("Dependencies") ? 0 : t.includes("Callers") ? 1 : t.includes("Unresolved") ? 2 : 3;
+    metaSections.sort((a, b) => order(a.title) - order(b.title));
+  }
+
+  const usedSoFar = Buffer.byteLength(lines.join("\n"), "utf-8");
+  let remainingForMeta = Math.max(0, maxBudget - usedSoFar - 24);
+  const baseAvail = Math.max(256, maxBudget - 128);
+
+  for (let i = 0; i < metaSections.length && remainingForMeta >= 96; i++) {
+    const sec = metaSections[i];
+    const leftCount = metaSections.length - i;
+    const shareCap = Math.max(160, Math.floor(baseAvail * sec.maxShare));
+    const fairCap = Math.max(120, Math.floor(remainingForMeta / leftCount));
+    const secCap = Math.min(remainingForMeta, Math.max(fairCap, shareCap));
+    const clipped = clipLinesToBudget([sec.title, ...sec.body], secCap);
+    const bytes = Buffer.byteLength(clipped.join("\n"), "utf-8") + 2;
+    if (bytes > remainingForMeta + 16) continue;
+    lines.push("", ...clipped);
+    remainingForMeta = Math.max(0, remainingForMeta - bytes);
   }
 
   return enforceBudget(lines, maxBudget);

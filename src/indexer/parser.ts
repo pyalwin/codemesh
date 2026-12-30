@@ -109,7 +109,7 @@ function isPascalTypeName(name: string): boolean {
 }
 
 class TypeScopeStack {
-  private readonly frames: Array<{ types: Map<string, string>; locals: Set<string> }> = [
+  private readonly frames: Array<{ types: Map<string, string | null>; locals: Set<string> }> = [
     { types: new Map(), locals: new Set() },
   ];
 
@@ -138,15 +138,17 @@ class TypeScopeStack {
   bind(varName: string | null | undefined, rawType: string | null | undefined): void {
     if (!varName || varName === "_" || varName === "self" || varName === "this" || varName === "cls") return;
     const bare = extractBareTypeName(rawType);
-    if (!bare) return;
-    this.frames[this.frames.length - 1].types.set(varName, bare);
+    // Explicitly record `null` when reassigned to an unknown/primitive type so any
+    // previous annotation in this or an enclosing frame is invalidated immediately.
+    this.frames[this.frames.length - 1].types.set(varName, bare ?? null);
   }
 
   lookup(varName: string | null | undefined): string | null {
     if (!varName) return null;
     for (let i = this.frames.length - 1; i >= 0; i--) {
-      const hit = this.frames[i].types.get(varName);
-      if (hit) return hit;
+      if (this.frames[i].types.has(varName)) {
+        return this.frames[i].types.get(varName) ?? null;
+      }
     }
     return null;
   }
@@ -615,12 +617,25 @@ function walkTS(
         const nameNode = node.childForFieldName("name");
         const typeAnn = node.childForFieldName("type");
         const val = node.childForFieldName("value");
+        if (val) visit(val, false);
         if (nameNode?.type === "identifier") {
           typeEnv.declareLocal(nameNode.text);
           if (typeAnn) typeEnv.bind(nameNode.text, typeAnn.text.replace(/^:\s*/, ""));
           else typeEnv.bind(nameNode.text, inferTsExprType(val));
         }
-        break;
+        return;
+      }
+
+      case "assignment_expression": {
+        const left = node.childForFieldName("left");
+        const right = node.childForFieldName("right");
+        if (right) visit(right, false);
+        if (left?.type === "identifier") {
+          typeEnv.bind(left.text, inferTsExprType(right));
+        } else if (left) {
+          visit(left, false);
+        }
+        return;
       }
 
       case "lexical_declaration":
@@ -935,12 +950,15 @@ function walkPython(
         const left = node.childForFieldName("left");
         const typeNode = node.childForFieldName("type");
         const right = node.childForFieldName("right");
+        if (right) visit(right);
         if (left?.type === "identifier") {
           typeEnv.declareLocal(left.text);
           if (typeNode) typeEnv.bind(left.text, typeNode.text);
           else typeEnv.bind(left.text, inferPyExprType(right));
+        } else if (left) {
+          visit(left);
         }
-        break;
+        return;
       }
 
       case "call": {
@@ -1192,6 +1210,7 @@ function walkGo(
       case "short_var_declaration": {
         const left = node.childForFieldName("left");
         const right = node.childForFieldName("right");
+        if (right) visit(right);
         if (left) {
           for (let i = 0; i < left.namedChildCount; i++) {
             const id = left.namedChild(i);
@@ -1203,7 +1222,24 @@ function walkGo(
           const val = right.namedChild(0);
           if (id?.type === "identifier") typeEnv.bind(id.text, inferGoExprType(val));
         }
-        break;
+        return;
+      }
+
+      case "assignment_statement": {
+        const left = node.childForFieldName("left");
+        const right = node.childForFieldName("right");
+        if (right) visit(right);
+        if (left && right && left.namedChildCount === 1 && right.namedChildCount === 1) {
+          const id = left.namedChild(0);
+          const val = right.namedChild(0);
+          if (id?.type === "identifier") typeEnv.bind(id.text, inferGoExprType(val));
+        } else if (left) {
+          for (let i = 0; i < left.namedChildCount; i++) {
+            const id = left.namedChild(i);
+            if (id?.type === "identifier") typeEnv.bind(id.text, null);
+          }
+        }
+        return;
       }
 
       case "var_spec": {
@@ -1445,13 +1481,26 @@ function walkRust(
         const pat = node.childForFieldName("pattern");
         const typeNode = node.childForFieldName("type");
         const val = node.childForFieldName("value");
+        if (val) visit(val);
         const varName = pat?.type === "identifier" ? pat.text : pat?.namedChildren.find((c) => c.type === "identifier")?.text;
         if (varName) {
           typeEnv.declareLocal(varName);
           if (typeNode) typeEnv.bind(varName, typeNode.text);
           else typeEnv.bind(varName, inferRustExprType(val));
         }
-        break;
+        return;
+      }
+
+      case "assignment_expression": {
+        const left = node.childForFieldName("left");
+        const right = node.childForFieldName("right");
+        if (right) visit(right);
+        if (left?.type === "identifier") {
+          typeEnv.bind(left.text, inferRustExprType(right));
+        } else if (left) {
+          visit(left);
+        }
+        return;
       }
 
       case "call_expression": {
@@ -1645,7 +1694,7 @@ function walkGeneric(
 // ─── Public Entry Point ─────────────────────────────────────────────
 
 /** Bump whenever parser extraction semantics change so CAS invalidates cleanly. */
-export const PARSER_VERSION = "v2.4";
+export const PARSER_VERSION = "v2.5";
 
 /**
  * Deterministic CAS cache key incorporating parser version, grammar language,

@@ -132,17 +132,17 @@ class TypeScopeStack {
         if (!varName || varName === "_" || varName === "self" || varName === "this" || varName === "cls")
             return;
         const bare = extractBareTypeName(rawType);
-        if (!bare)
-            return;
-        this.frames[this.frames.length - 1].types.set(varName, bare);
+        // Explicitly record `null` when reassigned to an unknown/primitive type so any
+        // previous annotation in this or an enclosing frame is invalidated immediately.
+        this.frames[this.frames.length - 1].types.set(varName, bare ?? null);
     }
     lookup(varName) {
         if (!varName)
             return null;
         for (let i = this.frames.length - 1; i >= 0; i--) {
-            const hit = this.frames[i].types.get(varName);
-            if (hit)
-                return hit;
+            if (this.frames[i].types.has(varName)) {
+                return this.frames[i].types.get(varName) ?? null;
+            }
         }
         return null;
     }
@@ -613,6 +613,8 @@ function walkTS(root, lines, symbols, imports, extendsList, calls) {
                 const nameNode = node.childForFieldName("name");
                 const typeAnn = node.childForFieldName("type");
                 const val = node.childForFieldName("value");
+                if (val)
+                    visit(val, false);
                 if (nameNode?.type === "identifier") {
                     typeEnv.declareLocal(nameNode.text);
                     if (typeAnn)
@@ -620,7 +622,20 @@ function walkTS(root, lines, symbols, imports, extendsList, calls) {
                     else
                         typeEnv.bind(nameNode.text, inferTsExprType(val));
                 }
-                break;
+                return;
+            }
+            case "assignment_expression": {
+                const left = node.childForFieldName("left");
+                const right = node.childForFieldName("right");
+                if (right)
+                    visit(right, false);
+                if (left?.type === "identifier") {
+                    typeEnv.bind(left.text, inferTsExprType(right));
+                }
+                else if (left) {
+                    visit(left, false);
+                }
+                return;
             }
             case "lexical_declaration":
             case "variable_declaration": {
@@ -939,6 +954,8 @@ function walkPython(root, lines, symbols, imports, extendsList, calls) {
                 const left = node.childForFieldName("left");
                 const typeNode = node.childForFieldName("type");
                 const right = node.childForFieldName("right");
+                if (right)
+                    visit(right);
                 if (left?.type === "identifier") {
                     typeEnv.declareLocal(left.text);
                     if (typeNode)
@@ -946,7 +963,10 @@ function walkPython(root, lines, symbols, imports, extendsList, calls) {
                     else
                         typeEnv.bind(left.text, inferPyExprType(right));
                 }
-                break;
+                else if (left) {
+                    visit(left);
+                }
+                return;
             }
             case "call": {
                 const fn = node.childForFieldName("function");
@@ -1188,6 +1208,8 @@ function walkGo(root, lines, symbols, imports, extendsList, calls) {
             case "short_var_declaration": {
                 const left = node.childForFieldName("left");
                 const right = node.childForFieldName("right");
+                if (right)
+                    visit(right);
                 if (left) {
                     for (let i = 0; i < left.namedChildCount; i++) {
                         const id = left.namedChild(i);
@@ -1201,7 +1223,27 @@ function walkGo(root, lines, symbols, imports, extendsList, calls) {
                     if (id?.type === "identifier")
                         typeEnv.bind(id.text, inferGoExprType(val));
                 }
-                break;
+                return;
+            }
+            case "assignment_statement": {
+                const left = node.childForFieldName("left");
+                const right = node.childForFieldName("right");
+                if (right)
+                    visit(right);
+                if (left && right && left.namedChildCount === 1 && right.namedChildCount === 1) {
+                    const id = left.namedChild(0);
+                    const val = right.namedChild(0);
+                    if (id?.type === "identifier")
+                        typeEnv.bind(id.text, inferGoExprType(val));
+                }
+                else if (left) {
+                    for (let i = 0; i < left.namedChildCount; i++) {
+                        const id = left.namedChild(i);
+                        if (id?.type === "identifier")
+                            typeEnv.bind(id.text, null);
+                    }
+                }
+                return;
             }
             case "var_spec": {
                 const nameNode = node.childForFieldName("name");
@@ -1431,6 +1473,8 @@ function walkRust(root, lines, symbols, imports, extendsList, calls) {
                 const pat = node.childForFieldName("pattern");
                 const typeNode = node.childForFieldName("type");
                 const val = node.childForFieldName("value");
+                if (val)
+                    visit(val);
                 const varName = pat?.type === "identifier" ? pat.text : pat?.namedChildren.find((c) => c.type === "identifier")?.text;
                 if (varName) {
                     typeEnv.declareLocal(varName);
@@ -1439,7 +1483,20 @@ function walkRust(root, lines, symbols, imports, extendsList, calls) {
                     else
                         typeEnv.bind(varName, inferRustExprType(val));
                 }
-                break;
+                return;
+            }
+            case "assignment_expression": {
+                const left = node.childForFieldName("left");
+                const right = node.childForFieldName("right");
+                if (right)
+                    visit(right);
+                if (left?.type === "identifier") {
+                    typeEnv.bind(left.text, inferRustExprType(right));
+                }
+                else if (left) {
+                    visit(left);
+                }
+                return;
             }
             case "call_expression": {
                 const fn = node.childForFieldName("function");
@@ -1617,7 +1674,7 @@ function walkGeneric(root, lines, symbols, imports, extendsList, calls) {
 }
 // ─── Public Entry Point ─────────────────────────────────────────────
 /** Bump whenever parser extraction semantics change so CAS invalidates cleanly. */
-export const PARSER_VERSION = "v2.4";
+export const PARSER_VERSION = "v2.5";
 /**
  * Deterministic CAS cache key incorporating parser version, grammar language,
  * and raw file bytes. Prevents cross-language collisions (e.g. renaming

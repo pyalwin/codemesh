@@ -12,7 +12,7 @@
 import type { CodeMeshStore } from "./mvcc.js";
 import type { TxKind } from "./types.js";
 /** Combined parser + call-binder generation stored in `engine_meta` to auto-invalidate stale workspaces on upgrade. */
-export declare const INDEX_GENERATION = "v2.4:b2.4";
+export declare const INDEX_GENERATION = "v2.5:b2.4";
 export interface SyncOptions {
     /** Force re-evaluation of all files even when mtime/size match. */
     force?: boolean;

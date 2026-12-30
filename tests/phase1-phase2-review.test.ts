@@ -328,4 +328,176 @@ describe("Phase 1 & 2 review fixes: execution semantics, graph safety, budgets, 
     expect(third.source?.status).toBe("modified_since_session");
     expect(third.source?.lines?.some((l) => l.text.includes("# updated retry logic"))).toBe(true);
   });
+
+  it("never hides unread source lines when budget clips an earlier session investigate call", () => {
+    mkdirSync(join(root, "src"), { recursive: true });
+    const bodyLines = Array.from(
+      { length: 34 },
+      (_, i) => `    step_${i} = compute_step_${i}(item, ${i})  # detailed step ${i} comment`,
+    );
+    writeFileSync(
+      join(root, "src", "long_fn.py"),
+      ["def long_protocol(item):", ...bodyLines, "    return step_33"].join("\n"),
+    );
+
+    engine = new CodeMeshEngine({ projectRoot: root });
+    engine.sync();
+
+    // Call 1 with tight budget delivers only a prefix of the 36-line function
+    const r1 = engine.investigate({
+      target: "src/long_fn.py:long_protocol",
+      budget: 1100,
+      sessionId: "review",
+    });
+    expect(r1.status).toBe("ok");
+    expect(r1.source?.status).toBe("fresh");
+    const lines1 = r1.source?.lines ?? [];
+    expect(lines1.length).toBeGreaterThan(0);
+    expect(lines1.length).toBeLessThan(36);
+    expect(r1.source?.remainingRanges?.length).toBeGreaterThan(0);
+
+    const text1 = formatInvestigate(r1, 1100);
+    expect(Buffer.byteLength(text1, "utf-8")).toBeLessThanOrEqual(1100);
+    // Every single line recorded in r1 MUST actually appear in the formatted text (zero post-hoc clipping!)
+    for (const l of lines1) {
+      expect(text1).toContain(`L${l.line}: `);
+    }
+
+    // Call 2 with larger budget in the SAME session MUST deliver all remaining unread lines
+    const r2 = engine.investigate({
+      target: "src/long_fn.py:long_protocol",
+      budget: 6000,
+      sessionId: "review",
+    });
+    expect(r2.source?.status).toBe("partial_in_session");
+    const lines2 = r2.source?.lines ?? [];
+    expect(lines2.length).toBe(36 - lines1.length);
+    // Union of call 1 + call 2 covers every line 1..36 with zero overlap and zero gaps
+    const allLineNums = [...lines1.map((l) => l.line), ...lines2.map((l) => l.line)].sort((a, b) => a - b);
+    expect(allLineNums).toEqual(Array.from({ length: 36 }, (_, i) => i + 1));
+
+    const text2 = formatInvestigate(r2, 6000);
+    expect(text2).toContain("already delivered in session; showing unread");
+    expect(text2).toContain("L36:     return step_33");
+
+    // Call 3 in the SAME session now truly has 0 remaining lines -> unchanged_in_session!
+    const r3 = engine.investigate({
+      target: "src/long_fn.py:long_protocol",
+      budget: 6000,
+      sessionId: "review",
+    });
+    expect(r3.source?.status).toBe("unchanged_in_session");
+    expect(r3.source?.lines).toBeUndefined();
+  });
+
+  it("invalidates receiver type annotations when a variable is reassigned to an unknown type", () => {
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(
+      join(root, "src", "clients.py"),
+      [
+        "class Alpha:",
+        "    def before(self): return 1",
+        "    def execute(self): return 2",
+        "",
+        "class Beta:",
+        "    def execute(self): return 3",
+        "",
+        "def get_value():",
+        "    return Beta()",
+        "",
+        "def route(client: Alpha):",
+        "    client.before()",
+        "    client = get_value()",
+        "    return client.execute()",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "src", "clients.ts"),
+      [
+        "export class AlphaTs {",
+        "  before(): number { return 1; }",
+        "  execute(): number { return 2; }",
+        "}",
+        "export class BetaTs {",
+        "  execute(): number { return 3; }",
+        "}",
+        "export function getValue(): any { return new BetaTs(); }",
+        "export function routeTs(client: AlphaTs) {",
+        "  client.before();",
+        "  client = getValue();",
+        "  return client.execute();",
+        "}",
+      ].join("\n"),
+    );
+
+    engine = new CodeMeshEngine({ projectRoot: root });
+    engine.sync();
+
+    const pyCalls = engine.store.getEdges({ fromId: "symbol:src/clients.py:route", types: ["calls"] });
+    const pyMapped = pyCalls.map((e) => `${e.toId}:${e.confidence}`);
+    expect(pyMapped).toContain("symbol:src/clients.py:Alpha.before:resolved");
+    expect(pyMapped).not.toContain("symbol:src/clients.py:Alpha.execute:resolved");
+
+    const tsCalls = engine.store.getEdges({ fromId: "symbol:src/clients.ts:routeTs", types: ["calls"] });
+    const tsMapped = tsCalls.map((e) => `${e.toId}:${e.confidence}`);
+    expect(tsMapped).toContain("symbol:src/clients.ts:AlphaTs.before:resolved");
+    expect(tsMapped).not.toContain("symbol:src/clients.ts:AlphaTs.execute:resolved");
+  });
+
+  it("adapts investigate depth, exception/cleanup paths, and failure-test ranking to --intent", () => {
+    mkdirSync(join(root, "src"), { recursive: true });
+    mkdirSync(join(root, "testing"), { recursive: true });
+    writeFileSync(
+      join(root, "src", "teardown.py"),
+      [
+        "def deep_leaf():",
+        "    return 1",
+        "",
+        "def finish_finalizer():",
+        "    return deep_leaf()",
+        "",
+        "def teardown_exact(stack):",
+        "    try:",
+        "        finish_finalizer()",
+        "    except Exception:",
+        "        raise RuntimeError('cleanup failed')",
+        "    finally:",
+        "        stack.clear()",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "testing", "test_teardown.py"),
+      [
+        "from src.teardown import teardown_exact",
+        "",
+        "def test_aaa_basic_ok():",
+        "    teardown_exact([])",
+        "",
+        "def test_zzz_multiple_teardown_failures():",
+        "    teardown_exact([])",
+      ].join("\n"),
+    );
+
+    engine = new CodeMeshEngine({ projectRoot: root });
+    engine.sync();
+
+    // `understand` defaults to depth 2 so 2-hop `deep_leaf` is included
+    const understand = engine.investigate({ target: "src/teardown.py:teardown_exact", intent: "understand" });
+    expect(understand.outgoing.map((h) => h.name)).toContain("deep_leaf");
+    expect(understand.debugPaths).toBeUndefined();
+
+    // `debug` extracts exception/cleanup paths and ranks failure-focused test FIRST ahead of `test_aaa_basic_ok`
+    const debug = engine.investigate({ target: "src/teardown.py:teardown_exact", intent: "debug" });
+    expect(debug.debugPaths?.some((d) => d.kind === "handler")).toBe(true);
+    expect(debug.debugPaths?.some((d) => d.kind === "error")).toBe(true);
+    expect(debug.debugPaths?.some((d) => d.kind === "cleanup")).toBe(true);
+    expect(debug.relevantTests[0]?.name).toBe("test_zzz_multiple_teardown_failures");
+
+    const debugText = formatInvestigate(debug, 4096);
+    expect(debugText).toContain("# Exception & Cleanup Paths");
+    expect(debugText.indexOf("# Exception & Cleanup Paths")).toBeLessThan(debugText.indexOf("# Dependencies"));
+    expect(debugText.indexOf("test_zzz_multiple_teardown_failures")).toBeLessThan(
+      debugText.indexOf("test_aaa_basic_ok"),
+    );
+  });
 });
