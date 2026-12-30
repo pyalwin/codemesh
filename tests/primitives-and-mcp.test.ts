@@ -105,13 +105,14 @@ describe("6 Orthogonal Primitives, Span-Projected Body Search, Formatting & MCP"
     expect(Buffer.byteLength(diffText, "utf-8")).toBeLessThanOrEqual(512);
   });
 
-  it("registers exactly 6 lean orthogonal tools on the MCP server", () => {
+  it("registers the 7 lean orthogonal tools on the MCP server", () => {
     const server = createServer(engine);
-    // Access internal tool registry of McpServer to assert exact 6-tool surface
+    // Access internal tool registry of McpServer to assert exact 7-tool surface
     const registered = (server as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
     expect(Object.keys(registered).sort()).toEqual([
       "codemesh_atlas",
       "codemesh_graph",
+      "codemesh_investigate",
       "codemesh_locate",
       "codemesh_memory",
       "codemesh_outline",

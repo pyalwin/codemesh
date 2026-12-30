@@ -107,16 +107,45 @@ function appendLocateBody(lines, out, indentPrefix = "") {
         lines.push(`${indentPrefix}  (no matches)`);
     }
 }
+function clipLinesToBudget(lines, budget) {
+    const full = lines.join("\n");
+    if (Buffer.byteLength(full, "utf-8") <= budget)
+        return lines;
+    const kept = [];
+    let used = 0;
+    const trailerReserve = 64;
+    for (const line of lines) {
+        const lineBytes = Buffer.byteLength(line, "utf-8") + 1;
+        if (kept.length > 0 && used + lineBytes + trailerReserve > budget) {
+            const omitted = lines.length - kept.length;
+            kept.push(`  ... [${omitted} lines omitted at ${budget}B slice budget]`);
+            break;
+        }
+        kept.push(line);
+        used += lineBytes;
+    }
+    return kept;
+}
 export function formatLocate(out, maxBytes) {
     if (out.batch && out.batch.length > 1) {
-        const lines = [
-            `[tx:${out.txId}] locate batch (${out.batch.length} queries) | ${out.definitions.length}/${out.totalDefinitions} defs, ${out.references.length}/${out.totalReferences} refs`,
-        ];
-        for (const sub of out.batch) {
-            lines.push("", `## "${sub.query}" (${sub.definitions.length}/${sub.totalDefinitions} defs, ${sub.references.length}/${sub.totalReferences} refs)`);
-            appendLocateBody(lines, sub);
+        const totalBudget = Math.max(512, Math.min(128 * 1024, maxBytes ?? DEFAULT_MAX_BYTES));
+        const header = `[tx:${out.txId}] locate batch (${out.batch.length} queries) | ${out.definitions.length}/${out.totalDefinitions} defs, ${out.references.length}/${out.totalReferences} refs`;
+        const lines = [header];
+        let remainingBudget = Math.max(256, totalBudget - Buffer.byteLength(header, "utf-8") - 32);
+        for (let i = 0; i < out.batch.length; i++) {
+            const sub = out.batch[i];
+            const queriesLeft = out.batch.length - i;
+            const sliceBudget = Math.max(120, Math.floor(remainingBudget / queriesLeft));
+            const subLines = [
+                `## "${sub.query}" (${sub.definitions.length}/${sub.totalDefinitions} defs, ${sub.references.length}/${sub.totalReferences} refs)`,
+            ];
+            appendLocateBody(subLines, sub);
+            const clipped = clipLinesToBudget(subLines, sliceBudget);
+            lines.push("", ...clipped);
+            const usedBytes = Buffer.byteLength(clipped.join("\n"), "utf-8") + 2;
+            remainingBudget = Math.max(0, remainingBudget - usedBytes);
         }
-        return enforceBudget(lines, maxBytes);
+        return enforceBudget(lines, totalBudget);
     }
     const lines = [
         `[tx:${out.txId}] locate "${out.query}" | ${out.definitions.length}/${out.totalDefinitions} defs, ${out.references.length}/${out.totalReferences} refs`,
@@ -133,7 +162,13 @@ export function formatOutline(out, maxBytes) {
     for (const e of out.entries) {
         lines.push("");
         if (e.status === "not_found") {
-            lines.push(`# ${e.target} [NOT FOUND]`);
+            if (e.missingSymbol) {
+                const hint = e.availableSymbols?.length ? `; top symbols: ${e.availableSymbols.join(", ")}` : "";
+                lines.push(`# ${e.target} [SYMBOL NOT FOUND in ${e.path}${hint}]`);
+            }
+            else {
+                lines.push(`# ${e.target} [NOT FOUND]`);
+            }
             continue;
         }
         if (e.status === "unchanged") {
@@ -157,6 +192,47 @@ export function formatOutline(out, maxBytes) {
     return enforceBudget(lines, maxBytes);
 }
 // ─── 4. Graph ───────────────────────────────────────────────────────
+function formatCallSites(hop) {
+    const sites = hop.callsites;
+    if (!sites || sites.length === 0) {
+        return hop.callLine ? ` @L${hop.callLine}` : "";
+    }
+    if (sites.length === 1) {
+        const s = sites[0];
+        return s.condition ? ` @L${s.line} [${s.condition}]` : ` @L${s.line}`;
+    }
+    const rendered = sites
+        .slice(0, 6)
+        .map((s) => (s.condition ? `@L${s.line} [${s.condition}]` : `@L${s.line}`))
+        .join(", ");
+    const extra = sites.length > 6 ? `, +${sites.length - 6} more` : "";
+    return ` (${sites.length} callsites: ${rendered}${extra})`;
+}
+function appendHopTree(lines, rootId, hops, arrow) {
+    const byParent = new Map();
+    for (const h of hops) {
+        const list = byParent.get(h.fromId) ?? [];
+        list.push(h);
+        byParent.set(h.fromId, list);
+    }
+    const emitted = new Set();
+    const walk = (parentId, depth) => {
+        const children = byParent.get(parentId);
+        if (!children)
+            return;
+        for (const h of children) {
+            const indent = "  ".repeat(depth);
+            const span = h.lineStart && h.lineEnd ? `:L${h.lineStart}-${h.lineEnd}` : "";
+            const siteInfo = formatCallSites(h);
+            lines.push(`${indent}${arrow} [${h.edgeType}:${h.confidence}] ${h.path}${span}  ${h.kind} ${h.name}${siteInfo}`);
+            if (!emitted.has(h.nodeId)) {
+                emitted.add(h.nodeId);
+                walk(h.nodeId, depth + 1);
+            }
+        }
+    };
+    walk(rootId, 1);
+}
 export function formatGraph(out, maxBytes) {
     if (out.status === "not_found") {
         return `[tx:${out.txId}] graph "${out.target}" [NOT FOUND — use codemesh_locate to find exact symbol/path]`;
@@ -186,21 +262,11 @@ export function formatGraph(out, maxBytes) {
         lines.push(`  ${formatNoteTag(n)}`);
     if (out.incoming.length > 0) {
         lines.push("", "# Incoming (callers / subclasses / importers)");
-        for (const h of out.incoming) {
-            const indent = "  ".repeat(h.depth);
-            const span = h.lineStart && h.lineEnd ? `:L${h.lineStart}-${h.lineEnd}` : "";
-            const atLine = h.callLine ? ` @L${h.callLine}` : "";
-            lines.push(`${indent}<- [${h.edgeType}:${h.confidence}] ${h.path}${span}  ${h.kind} ${h.name}${atLine}`);
-        }
+        appendHopTree(lines, r.id, out.incoming, "<-");
     }
     if (out.outgoing.length > 0) {
         lines.push("", "# Outgoing (callees / bases / imports)");
-        for (const h of out.outgoing) {
-            const indent = "  ".repeat(h.depth);
-            const span = h.lineStart && h.lineEnd ? `:L${h.lineStart}-${h.lineEnd}` : "";
-            const atLine = h.callLine ? ` @L${h.callLine}` : "";
-            lines.push(`${indent}-> [${h.edgeType}:${h.confidence}] ${h.path}${span}  ${h.kind} ${h.name}${atLine}`);
-        }
+        appendHopTree(lines, r.id, out.outgoing, "->");
     }
     if (out.coChanges.length > 0) {
         lines.push("", "# Git Co-Changes");
@@ -217,6 +283,108 @@ export function formatGraph(out, maxBytes) {
         }
     }
     return enforceBudget(lines, maxBytes);
+}
+// ─── 4b. Investigate (Source-Backed, Session-Deduplicated Dossier) ──
+export function formatInvestigate(out, budget = 4096) {
+    const maxBudget = Math.max(512, Math.min(65536, budget));
+    if (out.status === "not_found") {
+        return `[tx:${out.txId}] investigate "${out.target}" [NOT FOUND — use codemesh_locate to find exact symbol/path]`;
+    }
+    if (out.status === "ambiguous") {
+        const lines = [`[tx:${out.txId}] investigate "${out.target}" [AMBIGUOUS — specify path:Symbol or exact ID]`];
+        for (const c of out.ambiguousCandidates ?? []) {
+            lines.push(`  ${c.path}:L${c.lineStart}-${c.lineEnd}  ${c.kind} ${c.name}  (${c.id})`);
+        }
+        return enforceBudget(lines, maxBudget);
+    }
+    const r = out.root;
+    const hints = [`intent:${out.intent}`];
+    if (out.overloadsSkipped)
+        hints.push(`${out.overloadsSkipped} overload stub${out.overloadsSkipped === 1 ? "" : "s"} skipped`);
+    const lines = [
+        `[tx:${out.txId}] investigate ${r.kind} ${r.name} (${r.path}:L${r.lineStart}-${r.lineEnd}) [${hints.join("; ")}]`,
+    ];
+    if (r.signature)
+        lines.push(`  sig: ${r.signature}`);
+    if (r.doc)
+        lines.push(`  doc: ${r.doc}`);
+    for (const n of r.notes)
+        lines.push(`  ${formatNoteTag(n)}`);
+    const usedBytes = () => Buffer.byteLength(lines.join("\n"), "utf-8");
+    // Build metadata sections first so we know how much exact budget to reserve for deps/tests/unresolved
+    // and how much remains for source lines (avoiding source starving behavioral deps!)
+    const metaSections = [];
+    if (out.outgoing.length > 0) {
+        const depLines = [];
+        appendHopTree(depLines, r.id, out.outgoing, "->");
+        metaSections.push({ title: "# Dependencies (outgoing callsites & conditions)", body: depLines, maxShare: 0.28 });
+    }
+    if (out.incoming.length > 0) {
+        const callerLines = [];
+        appendHopTree(callerLines, r.id, out.incoming, "<-");
+        metaSections.push({ title: "# Callers (impact)", body: callerLines, maxShare: 0.18 });
+    }
+    if (out.relevantTests.length > 0) {
+        const testLines = [];
+        for (const t of out.relevantTests) {
+            if (t.reason === "calls") {
+                const span = t.lineStart && t.lineEnd ? `:L${t.lineStart}-${t.lineEnd}` : "";
+                const at = t.callLine ? ` @L${t.callLine}` : "";
+                testLines.push(`  [test:${t.confidence}] ${t.path}${span}${t.name ? `  ${t.name}` : ""}${at}`);
+            }
+            else {
+                testLines.push(`  [co_change:${t.confidence}] ${t.path}`);
+            }
+        }
+        metaSections.push({ title: "# Relevant Tests", body: testLines, maxShare: 0.12 });
+    }
+    if (out.unresolvedCalls.length > 0) {
+        const unresLines = [];
+        for (const u of out.unresolvedCalls) {
+            const cond = u.condition ? ` [${u.condition}]` : "";
+            unresLines.push(`  L${u.line}  ${u.expression}  (${u.reason})${cond}`);
+        }
+        metaSections.push({ title: "# Unresolved Calls (verify if relevant)", body: unresLines, maxShare: 0.12 });
+    }
+    const headerBytes = usedBytes();
+    const availAfterHeader = Math.max(256, maxBudget - headerBytes - 32);
+    // Reserve exact needed bytes for metadata sections (capped at their maxShare so source always gets >= 45%)
+    const clippedMeta = [];
+    let metaReserved = 0;
+    for (const sec of metaSections) {
+        const secCap = Math.max(160, Math.floor(availAfterHeader * sec.maxShare));
+        const secLines = [sec.title, ...sec.body];
+        const clipped = clipLinesToBudget(secLines, secCap);
+        clippedMeta.push(clipped);
+        metaReserved += Buffer.byteLength(clipped.join("\n"), "utf-8") + 2;
+    }
+    // Source section receives ALL remaining budget after header + metadata!
+    const sourceBudget = Math.max(256, availAfterHeader - metaReserved);
+    if (out.source) {
+        const src = out.source;
+        if (src.status === "unchanged_in_session") {
+            lines.push("", `# Source (${src.path}:L${src.lineStart}-${src.lineEnd}, hash:${src.fileHash})`, `  [UNCHANGED in session since tx:${src.previousTxId ?? "?"} — ${src.totalLines}L body intact; re-read skipped]`);
+        }
+        else if (src.status === "unavailable") {
+            lines.push("", `# Source (${src.path}:L${src.lineStart}-${src.lineEnd}) [UNAVAILABLE: ${src.note ?? "unreadable"}]`);
+        }
+        else {
+            const modTag = src.status === "modified_since_session" ? ` MODIFIED since tx:${src.previousTxId ?? "?"}` : "";
+            const srcLines = [`# Source (${src.path}:L${src.lineStart}-${src.lineEnd}, hash:${src.fileHash}${modTag})`];
+            for (const l of src.lines ?? []) {
+                srcLines.push(`L${l.line}: ${l.text}`);
+            }
+            if (src.truncatedLines && src.truncatedLines > 0) {
+                srcLines.push(`  ... [${src.truncatedLines} more lines in target; increase --budget to see full body]`);
+            }
+            const clippedSrc = clipLinesToBudget(srcLines, sourceBudget);
+            lines.push("", ...clippedSrc);
+        }
+    }
+    for (const secLines of clippedMeta) {
+        lines.push("", ...secLines);
+    }
+    return enforceBudget(lines, maxBudget);
 }
 // ─── 5. MVCC Tx Status & Diff ───────────────────────────────────────
 export function formatTxStatus(out, maxBytes) {

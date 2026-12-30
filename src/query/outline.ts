@@ -23,6 +23,8 @@ export interface OutlineEntry {
   target: string;
   status: "ok" | "unchanged" | "not_found";
   path?: string;
+  missingSymbol?: string;
+  availableSymbols?: string[];
   fileHash?: string;
   lineCount?: number;
   language?: string;
@@ -102,20 +104,33 @@ export function queryOutline(store: CodeMeshStore, sync: SyncEngine, input: Outl
     const notes = store.listResolvedNotes({ pathPrefix: file.path, asOfTx: txId });
 
     let outline = cas?.outlineText ?? "";
-    if (symbolFilter && cas) {
+    if (symbolFilter) {
       // Scope outline to the requested class/symbol and its nested members
       const syms = store.getSymbols({ asOfTx: txId, path: file.path });
-      const matching = syms.filter((s) => s.name === symbolFilter || s.name.startsWith(`${symbolFilter}.`));
-      if (matching.length > 0) {
-        const lines: string[] = [];
-        for (const s of matching) {
-          const depth = s.name === symbolFilter ? 0 : s.name.split(".").length - symbolFilter.split(".").length;
-          const indent = "  ".repeat(Math.max(0, depth));
-          const docTag = s.doc ? `  # ${s.doc}` : "";
-          lines.push(`${indent}L${s.lineStart}-${s.lineEnd}  ${s.kind} ${s.signature}${docTag}`);
-        }
-        outline = lines.join("\n");
+      let matching = syms.filter((s) => s.name === symbolFilter || s.name.startsWith(`${symbolFilter}.`));
+      if (matching.length === 0) {
+        matching = syms.filter((s) => s.leafName === symbolFilter);
       }
+      if (matching.length === 0) {
+        const topLevel = syms.filter((s) => !s.name.includes(".")).map((s) => s.name).slice(0, 12);
+        entries.push({
+          target: raw,
+          status: "not_found",
+          path: file.path,
+          missingSymbol: symbolFilter,
+          ...(topLevel.length > 0 ? { availableSymbols: topLevel } : {}),
+        });
+        continue;
+      }
+      const lines: string[] = [];
+      for (const s of matching) {
+        const baseDepth = s.name.startsWith(`${symbolFilter}.`) ? symbolFilter.split(".").length : s.name.split(".").length;
+        const depth = s.name === symbolFilter ? 0 : Math.max(0, s.name.split(".").length - baseDepth);
+        const indent = "  ".repeat(depth);
+        const docTag = s.doc ? `  # ${s.doc}` : "";
+        lines.push(`${indent}L${s.lineStart}-${s.lineEnd}  ${s.kind} ${s.signature}${docTag}`);
+      }
+      outline = lines.join("\n");
     }
 
     entries.push({

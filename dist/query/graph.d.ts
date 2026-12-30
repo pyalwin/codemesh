@@ -5,7 +5,7 @@
  */
 import type { CodeMeshStore } from "../engine/mvcc.js";
 import type { SyncEngine } from "../engine/sync.js";
-import type { EdgeConfidence, EdgeType, ResolvedNote, SymbolKind } from "../engine/types.js";
+import type { CallSite, EdgeConfidence, EdgeType, ResolvedNote, SymbolKind, TxFile, TxSymbol } from "../engine/types.js";
 export interface GraphInput {
     /** File path, `file:<path>`, `symbol:<path>:<name>`, `<path>:<Symbol>`, or unique symbol name. */
     target: string;
@@ -14,6 +14,8 @@ export interface GraphInput {
     edgeTypes?: EdgeType[];
     /** Include test/spec/fixture files in graph hops. Defaults to false for production targets, true for test targets. */
     includeTests?: boolean;
+    /** Allow BFS traversal to expand through speculative `inferred` edges (default: false). */
+    expandInferred?: boolean;
     asOfTx?: number;
     sessionId?: string;
     maxBytes?: number;
@@ -22,6 +24,7 @@ export interface GraphHop {
     depth: number;
     direction: "out" | "in";
     edgeType: EdgeType;
+    /** Path-propagated confidence: any hop reached through an `inferred` ancestor is marked `inferred`. */
     confidence: EdgeConfidence;
     fromId: string;
     nodeId: string;
@@ -32,6 +35,7 @@ export interface GraphHop {
     lineEnd?: number;
     signature?: string;
     callLine?: number;
+    callsites?: CallSite[];
 }
 export interface GraphOutput {
     txId: number;
@@ -69,4 +73,17 @@ export interface GraphOutput {
         confidence: number;
     }>;
 }
+export declare function resolveGraphTarget(store: CodeMeshStore, rawTarget: string, txId: number, preferProd?: boolean): {
+    kind: "file";
+    file: TxFile;
+} | {
+    kind: "symbol";
+    sym: TxSymbol;
+    overloadsSkipped?: number;
+} | {
+    kind: "ambiguous";
+    candidates: TxSymbol[];
+} | {
+    kind: "not_found";
+};
 export declare function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphInput): GraphOutput;

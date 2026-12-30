@@ -11,6 +11,7 @@ import { type AtlasInput, type AtlasOutput } from "../query/atlas.js";
 import { type LocateInput, type LocateOutput } from "../query/locate.js";
 import { type OutlineInput, type OutlineOutput } from "../query/outline.js";
 import { type GraphInput, type GraphOutput } from "../query/graph.js";
+import { type InvestigateInput, type InvestigateOutput } from "../query/investigate.js";
 import { type TxDiffInput, type TxStatusOutput } from "../query/tx.js";
 import { type ListNotesInput, type ListNotesOutput, type PinNoteInput, type PinNoteOutput } from "../query/memory.js";
 export interface EngineOptions {
@@ -31,6 +32,7 @@ export declare class CodeMeshEngine {
     locate(input: LocateInput): LocateOutput;
     outline(input: OutlineInput): OutlineOutput;
     graph(input: GraphInput): GraphOutput;
+    investigate(input: InvestigateInput): InvestigateOutput;
     txStatus(sessionId?: string): TxStatusOutput;
     txDiff(input: TxDiffInput): TxDiff;
     pin(input: PinNoteInput): PinNoteOutput;
@@ -47,5 +49,6 @@ export type { AtlasInput, AtlasOutput } from "../query/atlas.js";
 export type { LocateInput, LocateOutput } from "../query/locate.js";
 export type { OutlineInput, OutlineOutput } from "../query/outline.js";
 export type { GraphInput, GraphOutput } from "../query/graph.js";
+export type { InvestigateInput, InvestigateIntent, InvestigateOutput } from "../query/investigate.js";
 export type { TxDiffInput, TxStatusOutput } from "../query/tx.js";
 export type { ListNotesInput, ListNotesOutput, PinNoteInput, PinNoteOutput } from "../query/memory.js";

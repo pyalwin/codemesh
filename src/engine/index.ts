@@ -14,6 +14,7 @@ import { queryAtlas, type AtlasInput, type AtlasOutput } from "../query/atlas.js
 import { queryLocate, type LocateInput, type LocateOutput } from "../query/locate.js";
 import { queryOutline, type OutlineInput, type OutlineOutput } from "../query/outline.js";
 import { queryGraph, type GraphInput, type GraphOutput } from "../query/graph.js";
+import { queryInvestigate, type InvestigateInput, type InvestigateOutput } from "../query/investigate.js";
 import { queryTxDiff, queryTxStatus, type TxDiffInput, type TxStatusOutput } from "../query/tx.js";
 import {
   listMemoryNotes,
@@ -60,7 +61,7 @@ export class CodeMeshEngine {
     return this.store.gc(keepLastTx);
   }
 
-  // ─── 6 Orthogonal Navigation Memory Primitives ────────────────────
+  // ─── Navigation & Source-Backed Investigation Primitives ──────────
 
   atlas(input?: AtlasInput): AtlasOutput {
     return queryAtlas(this.store, this.syncEngine, input);
@@ -76,6 +77,10 @@ export class CodeMeshEngine {
 
   graph(input: GraphInput): GraphOutput {
     return queryGraph(this.store, this.syncEngine, input);
+  }
+
+  investigate(input: InvestigateInput): InvestigateOutput {
+    return queryInvestigate(this.store, this.syncEngine, this.projectRoot, input);
   }
 
   txStatus(sessionId?: string): TxStatusOutput {
@@ -124,5 +129,6 @@ export type { AtlasInput, AtlasOutput } from "../query/atlas.js";
 export type { LocateInput, LocateOutput } from "../query/locate.js";
 export type { OutlineInput, OutlineOutput } from "../query/outline.js";
 export type { GraphInput, GraphOutput } from "../query/graph.js";
+export type { InvestigateInput, InvestigateIntent, InvestigateOutput } from "../query/investigate.js";
 export type { TxDiffInput, TxStatusOutput } from "../query/tx.js";
 export type { ListNotesInput, ListNotesOutput, PinNoteInput, PinNoteOutput } from "../query/memory.js";

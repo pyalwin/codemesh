@@ -10,15 +10,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CodeMeshEngine } from "./engine/index.js";
 import { handleReadHook } from "./harness/read-hook.js";
-import { formatAtlas, formatGraph, formatLocate, formatNotesList, formatOutline, formatPinResult, formatTxDiff, formatTxStatus, } from "./format/compact-text.js";
+import { formatAtlas, formatGraph, formatInvestigate, formatLocate, formatNotesList, formatOutline, formatPinResult, formatTxDiff, formatTxStatus, } from "./format/compact-text.js";
 function readVersion() {
     try {
         const here = dirname(fileURLToPath(import.meta.url));
         const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf-8"));
-        return pkg.version ?? "2.2.0";
+        return pkg.version ?? "2.3.0";
     }
     catch {
-        return "2.2.0";
+        return "2.3.0";
     }
 }
 function printHelp() {
@@ -33,8 +33,10 @@ Usage:
                                                         Unified symbol + FTS + trigram + body-text locator (supports batching)
   codemesh outline <target...> [--since-tx N] [--as-of-tx N] [--session ID] [--max-bytes N] [--json]
                                                         Lossless AST skeleton for 1-8 files or classes
-  codemesh graph <target> [--direction out|in|both] [--depth N] [--edge TYPE]... [--include-tests] [--as-of-tx N] [--json]
-                                                        Multi-hop callers, callees, imports, extends, co-changes
+  codemesh graph <target> [--direction out|in|both] [--depth N] [--edge TYPE]... [--include-tests] [--expand-inferred] [--as-of-tx N] [--json]
+                                                        Multi-hop callers, callees (with callsites/conditions), imports, extends, co-changes
+  codemesh investigate <target> [--intent modify|understand|debug] [--budget N] [--depth N] [--session ID] [--as-of-tx N] [--json]
+                                                        Source-backed, session-deduplicated dossier (source + deps + tests + unresolved)
   codemesh tx status [--session ID] [--json]            Show MVCC HEAD, sessions, and tx log
   codemesh tx diff [--since-tx N] [--to-tx N] [--path P] [--no-body] [--session ID] [--json]
                                                         Exact MVCC structural diff (modified vs moved)
@@ -53,7 +55,7 @@ Environment:
 function parseArgs(argv) {
     const positionals = [];
     const flags = new Map();
-    const booleanFlags = new Set(["json", "force", "no-refs", "no-body", "include-tests", "help", "version", "v", "h"]);
+    const booleanFlags = new Set(["json", "force", "no-refs", "no-body", "include-tests", "expand-inferred", "help", "version", "v", "h"]);
     for (let i = 0; i < argv.length; i++) {
         const token = argv[i];
         if (token === "--") {
@@ -261,11 +263,28 @@ function main() {
                     depth: getInt(flags, "depth"),
                     edgeTypes,
                     ...(flags.has("include-tests") ? { includeTests: true } : {}),
+                    ...(flags.has("expand-inferred") ? { expandInferred: true } : {}),
                     asOfTx: getInt(flags, "as-of-tx"),
                     sessionId: getStr(flags, "session"),
                     maxBytes,
                 });
                 emit(out, formatGraph(out, maxBytes));
+                break;
+            }
+            case "investigate": {
+                const target = positionals[1];
+                if (!target)
+                    throw new Error("Usage: codemesh investigate <target>");
+                const budget = getInt(flags, "budget") ?? getInt(flags, "max-bytes") ?? 4096;
+                const out = engine.investigate({
+                    target,
+                    intent: getStr(flags, "intent") ?? "modify",
+                    budget,
+                    depth: getInt(flags, "depth"),
+                    asOfTx: getInt(flags, "as-of-tx"),
+                    sessionId: getStr(flags, "session"),
+                });
+                emit(out, formatInvestigate(out, budget));
                 break;
             }
             case "tx": {

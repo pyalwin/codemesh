@@ -12,6 +12,7 @@ import { queryAtlas } from "../query/atlas.js";
 import { queryLocate } from "../query/locate.js";
 import { queryOutline } from "../query/outline.js";
 import { queryGraph } from "../query/graph.js";
+import { queryInvestigate } from "../query/investigate.js";
 import { queryTxDiff, queryTxStatus } from "../query/tx.js";
 import { listMemoryNotes, pinMemoryNote, } from "../query/memory.js";
 export class CodeMeshEngine {
@@ -38,7 +39,7 @@ export class CodeMeshEngine {
     gc(keepLastTx = 100) {
         return this.store.gc(keepLastTx);
     }
-    // ─── 6 Orthogonal Navigation Memory Primitives ────────────────────
+    // ─── Navigation & Source-Backed Investigation Primitives ──────────
     atlas(input) {
         return queryAtlas(this.store, this.syncEngine, input);
     }
@@ -50,6 +51,9 @@ export class CodeMeshEngine {
     }
     graph(input) {
         return queryGraph(this.store, this.syncEngine, input);
+    }
+    investigate(input) {
+        return queryInvestigate(this.store, this.syncEngine, this.projectRoot, input);
     }
     txStatus(sessionId) {
         return queryTxStatus(this.store, this.syncEngine, sessionId);

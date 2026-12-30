@@ -131,17 +131,25 @@ function countDriftedSnapshotFiles(
   return drifted;
 }
 
+interface BodySearchResult {
+  hits: Array<{ path: string; line: number; text: string }>;
+  cappedFiles: number;
+  truncated: boolean;
+}
+
 function searchBodyLines(
   projectRoot: string,
   query: string,
   indexedPaths: Set<string>,
   pathPrefix?: string,
   maxRawHits = 80,
-): Array<{ path: string; line: number; text: string }> {
+  perFileCap = 10,
+): BodySearchResult {
   const cleanQuery = query.trim();
-  if (cleanQuery.length < 2) return [];
+  if (cleanQuery.length < 2) return { hits: [], cappedFiles: 0, truncated: false };
 
-  // Prefer ripgrep (`rg --fixed-strings --line-number --no-heading`) for speed
+  // Prefer ripgrep (`rg --fixed-strings --line-number --no-heading`) for speed.
+  // Request `perFileCap + 1` per file so we detect per-file truncation reliably instead of silently dropping matches.
   try {
     const target = pathPrefix ? join(projectRoot, pathPrefix) : projectRoot;
     const stdout = execFileSync(
@@ -151,7 +159,7 @@ function searchBodyLines(
         "--line-number",
         "--no-heading",
         "--color=never",
-        "--max-count=10",
+        `--max-count=${perFileCap + 1}`,
         "--max-filesize=1M",
         "--glob=!.git",
         "--glob=!node_modules",
@@ -169,6 +177,9 @@ function searchBodyLines(
       },
     );
     const hits: Array<{ path: string; line: number; text: string }> = [];
+    const perFileCount = new Map<string, number>();
+    const cappedSet = new Set<string>();
+    let truncated = false;
     for (const rawLine of stdout.split("\n")) {
       if (!rawLine) continue;
       let relPath: string;
@@ -191,34 +202,56 @@ function searchBodyLines(
         text = m[3].trim();
       }
       if (!indexedPaths.has(relPath)) continue;
+      const prevCount = perFileCount.get(relPath) ?? 0;
+      if (prevCount >= perFileCap) {
+        cappedSet.add(relPath);
+        truncated = true;
+        continue;
+      }
+      if (hits.length >= maxRawHits) {
+        truncated = true;
+        break;
+      }
+      perFileCount.set(relPath, prevCount + 1);
       hits.push({ path: relPath, line: lineNum, text: text.slice(0, 140) });
-      if (hits.length >= maxRawHits) break;
     }
-    return hits;
+    return { hits, cappedFiles: cappedSet.size, truncated };
   } catch (err: unknown) {
     // rg exits 1 when no matches found — that's not an error
     const status = (err as { status?: number })?.status;
-    if (status === 1) return [];
+    if (status === 1) return { hits: [], cappedFiles: 0, truncated: false };
   }
 
   // Pure-JS streaming fallback if `rg` is unavailable
   const hits: Array<{ path: string; line: number; text: string }> = [];
+  const cappedSet = new Set<string>();
+  let truncated = false;
   const lowerQ = cleanQuery.toLowerCase();
   for (const relPath of indexedPaths) {
     if (pathPrefix && relPath !== pathPrefix && !relPath.startsWith(`${pathPrefix}/`)) continue;
     try {
       const lines = readFileSync(join(projectRoot, relPath), "utf-8").split("\n");
+      let fileHits = 0;
       for (let i = 0; i < lines.length; i++) {
         if (lines[i].toLowerCase().includes(lowerQ)) {
+          if (fileHits >= perFileCap) {
+            cappedSet.add(relPath);
+            truncated = true;
+            break;
+          }
+          if (hits.length >= maxRawHits) {
+            truncated = true;
+            return { hits, cappedFiles: cappedSet.size, truncated };
+          }
+          fileHits++;
           hits.push({ path: relPath, line: i + 1, text: lines[i].trim().slice(0, 140) });
-          if (hits.length >= maxRawHits) return hits;
         }
       }
     } catch {
       continue;
     }
   }
-  return hits;
+  return { hits, cappedFiles: cappedSet.size, truncated };
 }
 
 function runSingleLocate(
@@ -310,11 +343,12 @@ function runSingleLocate(
       const exactDefLines = new Set(
         [...byId.values()].filter((c) => c.tier <= 2).map((c) => `${c.sym.path}:${c.sym.lineStart}`),
       );
-      const rawHits = searchBodyLines(projectRoot, query, livePaths, pathPrefix, 60);
+      const perFileCap = Math.max(10, limit);
+      const bodyRes = searchBodyLines(projectRoot, query, livePaths, pathPrefix, Math.max(60, limit * 4), perFileCap);
 
       const seenEnclosing = new Set<string>();
       const projected: LocatedReference[] = [];
-      for (const hit of rawHits) {
+      for (const hit of bodyRes.hits) {
         if (exactDefLines.has(`${hit.path}:${hit.line}`)) continue;
 
         // When pinned via `asOfTx`, verify the file on disk still matches the snapshot's CAS hash!
@@ -350,12 +384,24 @@ function runSingleLocate(
         });
       }
 
+      const noteParts: string[] = [];
       if (isPinned) {
         skippedStaleFiles = countDriftedSnapshotFiles(projectRoot, snapshotFiles, verifiedCache);
         if (skippedStaleFiles > 0) {
           referencesIncomplete = true;
-          referencesNote = `skipped ${skippedStaleFiles} file(s) modified on disk since pinned tx:${txId}`;
+          noteParts.push(`skipped ${skippedStaleFiles} file(s) modified on disk since pinned tx:${txId}`);
         }
+      }
+      if (bodyRes.truncated) {
+        referencesIncomplete = true;
+        noteParts.push(
+          bodyRes.cappedFiles > 0
+            ? `capped at ${perFileCap} matches/file in ${bodyRes.cappedFiles} file(s); narrow --path or raise --limit`
+            : `capped at raw match limit; narrow --path or raise --limit`,
+        );
+      }
+      if (noteParts.length > 0) {
+        referencesNote = noteParts.join("; ");
       }
 
       totalReferences = projected.length;
@@ -501,7 +547,7 @@ export function queryLocate(
     });
   }
 
-  const perQueryLimit = Math.max(2, Math.min(limit, Math.ceil(limit / 2) + 2));
+  const perQueryLimit = Math.max(1, Math.min(limit, limit <= 2 ? limit : Math.ceil(limit / 2) + 2));
   const batch = uniqueQueries.map((q) =>
     runSingleLocate(store, projectRoot, txId, isPinned, headTx, q, {
       pathPrefix,

@@ -264,13 +264,56 @@ export class SyncEngine {
             }
             const changedAndDeletedSet = new Set([...structuralPaths, ...bodyOnlyPaths]);
             // Only files pointing INTO structurally changed or deleted files need edge re-linking,
+            // PLUS files holding `inferred` edges whose target symbol name/leaf became ambiguous (or unique)
+            // because a structural change added/removed a symbol with the same name/leaf,
             // PLUS any existing files with unresolved imports now satisfied by newly added files.
             const affectedDependentPaths = new Set();
-            if (!isInitial && structuralPaths.length > 0) {
+            if (!isInitial && !forceRefresh && structuralPaths.length > 0) {
                 for (const p of structuralPaths) {
                     for (const edge of this.store.getEdges({ toPath: p })) {
                         if (!changedAndDeletedSet.has(edge.fromPath) && diskMap.has(edge.fromPath)) {
                             affectedDependentPaths.add(edge.fromPath);
+                        }
+                    }
+                }
+                // Incremental invalidation for global `inferred` edges when candidate sets change
+                const changedNames = new Set();
+                const stmtOldNames = this.store.db.prepare("SELECT name, leaf_name FROM tx_symbols WHERE path = ? AND xmax IS NULL");
+                const preparedByPath = new Map(prepared.map((item) => [item.entry.relPath, item]));
+                for (const p of structuralPaths) {
+                    const oldRows = stmtOldNames.all(p);
+                    const oldSet = new Set();
+                    for (const r of oldRows) {
+                        oldSet.add(r.name);
+                        oldSet.add(r.leaf_name);
+                    }
+                    const newSet = new Set();
+                    const item = preparedByPath.get(p);
+                    if (item) {
+                        for (const s of item.symbols) {
+                            newSet.add(s.name);
+                            newSet.add(s.leafName);
+                        }
+                    }
+                    for (const n of oldSet)
+                        if (!newSet.has(n))
+                            changedNames.add(n);
+                    for (const n of newSet)
+                        if (!oldSet.has(n))
+                            changedNames.add(n);
+                }
+                if (changedNames.size > 0) {
+                    const inferredRows = this.store.db
+                        .prepare(`SELECT DISTINCT e.from_path, s.name, s.leaf_name
+               FROM tx_edges e
+               JOIN tx_symbols s ON s.id = e.to_id AND s.xmax IS NULL
+               WHERE e.xmax IS NULL AND e.confidence = 'inferred'`)
+                        .all();
+                    for (const r of inferredRows) {
+                        if (changedAndDeletedSet.has(r.from_path) || !diskMap.has(r.from_path))
+                            continue;
+                        if (changedNames.has(r.name) || changedNames.has(r.leaf_name)) {
+                            affectedDependentPaths.add(r.from_path);
                         }
                     }
                 }

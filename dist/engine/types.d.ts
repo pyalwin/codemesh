@@ -37,6 +37,10 @@ export interface CasExtends {
     kind: "extends" | "implements";
     lineNumber: number;
 }
+export interface CallSite {
+    line: number;
+    condition?: string;
+}
 export interface CasCall {
     /** Enclosing callable symbol qualified name, or null for module-level calls. */
     callerQualifiedName: string | null;
@@ -46,6 +50,8 @@ export interface CasCall {
     receiverType?: string | null;
     /** True when a bare call invokes a locally bound parameter or variable rather than a module/global callable. */
     calleeIsLocal?: boolean;
+    /** Immediate enclosing control-flow guard (e.g. "if rep.passed and not setuponly", "except Exception", "finally"). */
+    condition?: string;
     /** Bare callee identifier (e.g. "get_default", "validate"). */
     callee: string;
     lineNumber: number;

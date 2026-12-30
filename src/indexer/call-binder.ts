@@ -6,22 +6,35 @@
  * - `inferred`: unique global match across the codebase (ambiguous globals are never blindly mislinked).
  */
 
-import type { CasFileFacts, EdgeConfidence, TxEdge, TxSymbol } from "../engine/types.js";
+import type { CallSite, CasFileFacts, EdgeConfidence, TxEdge, TxSymbol } from "../engine/types.js";
 import { ImportResolver } from "./import-resolver.js";
 
 const BUILTIN_NOISE = new Set([
+  // Python builtins & container/string/IO methods
   "len", "str", "int", "float", "bool", "list", "dict", "set", "tuple", "isinstance",
-  "issubclass", "hasattr", "getattr", "setattr", "super", "type", "print", "range",
+  "issubclass", "hasattr", "getattr", "setattr", "delattr", "super", "type", "print", "range",
   "enumerate", "zip", "min", "max", "sum", "any", "all", "sorted", "reversed", "repr",
-  "id", "hash", "iter", "next", "open", "format", "abs", "round", "chr", "ord",
+  "id", "hash", "iter", "next", "open", "format", "abs", "round", "chr", "ord", "callable",
+  "append", "extend", "insert", "remove", "index", "count", "copy", "update", "setdefault",
+  "items", "popitem", "discard", "union", "intersection", "difference", "issubset", "issuperset",
+  "read", "readline", "readlines", "write", "writelines", "close", "seek", "tell", "flush",
+  "strip", "lstrip", "rstrip", "lower", "upper", "title", "capitalize", "encode", "decode",
+  "startswith", "endswith", "splitlines", "partition", "rpartition", "rsplit", "rfind", "zfill",
+  // JS/TS builtins & array/string/map/console methods
   "log", "warn", "error", "info", "debug", "push", "pop", "shift", "unshift", "map",
   "filter", "reduce", "forEach", "find", "some", "every", "slice", "splice", "join",
   "split", "trim", "includes", "indexOf", "startsWith", "endsWith", "replace", "match",
   "get", "set", "has", "delete", "add", "clear", "keys", "values", "entries", "toString",
-  "valueOf", "parse", "stringify", "from", "isArray", "assign", "freeze", "keys",
+  "valueOf", "parse", "stringify", "from", "isArray", "assign", "freeze",
   "Error", "TypeError", "ValueError", "KeyError", "RuntimeError", "AttributeError",
   "Promise", "Array", "Object", "Map", "Set", "Number", "String", "Boolean", "Date",
   "RegExp", "JSON", "Math", "Buffer", "require", "fetch", "setTimeout", "clearTimeout",
+  // Rust & Go common stdlib/container methods
+  "clone", "unwrap", "unwrap_or", "unwrap_or_else", "expect", "is_empty", "is_some", "is_none",
+  "is_ok", "is_err", "into", "as_ref", "as_mut", "as_str", "as_bytes", "into_iter", "iter_mut",
+  "collect", "push_str", "to_string", "to_owned", "to_vec", "chars", "bytes", "lines", "contains",
+  "Close", "Write", "Read", "Append", "Len", "Cap", "Reset", "Bytes", "WriteString", "WriteByte",
+  "Println", "Printf", "Sprintf", "Errorf", "Fatalf", "Panicf",
 ]);
 
 export interface FileResolutionUnit {
@@ -78,7 +91,7 @@ export interface SymbolLookup {
   findUniqueClassByName(langFam: string, leaf: string, excludeTests?: boolean): SymbolStub | null;
 }
 
-export const BINDER_VERSION = "b2.3";
+export const BINDER_VERSION = "b2.4";
 
 /** Identify test/spec files across TS/JS, Python, Go, Rust, Java, and C/C++. */
 export function isTestPath(path: string): boolean {
@@ -188,6 +201,7 @@ export function resolveEdgesForFiles(
   const resolver = new ImportResolver(projectRoot, allPathsArr);
   const edges: Array<Omit<TxEdge, "xmin" | "xmax">> = [];
   const seenEdgeIds = new Set<string>();
+  const callEdgesById = new Map<string, Omit<TxEdge, "xmin" | "xmax">>();
 
   // Group `.go` files by directory so receiver calls on a Go struct defined across
   // multiple files in the same package resolve with `resolved` confidence.
@@ -205,6 +219,32 @@ export function resolveEdgesForFiles(
     if (seenEdgeIds.has(e.id)) return;
     seenEdgeIds.add(e.id);
     edges.push(e);
+  };
+
+  const pushCallEdge = (
+    e: Omit<TxEdge, "xmin" | "xmax">,
+    site: CallSite,
+  ): void => {
+    const existing = callEdgesById.get(e.id);
+    if (!existing) {
+      const edge: Omit<TxEdge, "xmin" | "xmax"> = {
+        ...e,
+        data: { line: site.line, callsites: [site] },
+      };
+      callEdgesById.set(e.id, edge);
+      seenEdgeIds.add(e.id);
+      edges.push(edge);
+      return;
+    }
+    if (e.confidence === "resolved" && existing.confidence !== "resolved") {
+      existing.confidence = "resolved";
+    }
+    const existingSites = (existing.data?.callsites as CallSite[] | undefined) ?? [];
+    if (!existingSites.some((s) => s.line === site.line && s.condition === site.condition)) {
+      existingSites.push(site);
+      existingSites.sort((a, b) => a.line - b.line);
+      existing.data = { line: existingSites[0].line, callsites: existingSites };
+    }
   };
 
   // Pass 1: Resolve imports & extends first so extends map is available for self/this calls
@@ -559,16 +599,22 @@ export function resolveEdgesForFiles(
       }
 
       if (target && target.id !== fromId) {
-        pushEdge({
-          id: `calls:${fromId}->${target.id}`,
-          type: "calls",
-          fromId,
-          toId: target.id,
-          fromPath: unit.path,
-          toPath: target.path,
-          confidence,
-          data: { line: call.lineNumber },
-        });
+        pushCallEdge(
+          {
+            id: `calls:${fromId}->${target.id}`,
+            type: "calls",
+            fromId,
+            toId: target.id,
+            fromPath: unit.path,
+            toPath: target.path,
+            confidence,
+            data: null,
+          },
+          {
+            line: call.lineNumber,
+            ...(call.condition ? { condition: call.condition } : {}),
+          },
+        );
       }
     }
   }

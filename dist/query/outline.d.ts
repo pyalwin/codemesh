@@ -20,6 +20,8 @@ export interface OutlineEntry {
     target: string;
     status: "ok" | "unchanged" | "not_found";
     path?: string;
+    missingSymbol?: string;
+    availableSymbols?: string[];
     fileHash?: string;
     lineCount?: number;
     language?: string;

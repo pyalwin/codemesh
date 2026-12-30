@@ -147,6 +147,88 @@ class TypeScopeStack {
         return null;
     }
 }
+const CALLABLE_BOUNDARY_TYPES = new Set([
+    "function_definition",
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "method_declaration",
+    "arrow_function",
+    "function_expression",
+    "function_item",
+    "class_definition",
+    "class_declaration",
+    "abstract_class_declaration",
+    "program",
+    "module",
+    "source_file",
+]);
+function compactCond(raw, maxLen = 64) {
+    const clean = raw.replace(/\s+/g, " ").trim();
+    return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+/**
+ * Walk upward from a call AST node to the enclosing function boundary and capture
+ * up to 2 immediate control-flow guards (e.g. `if rep.passed and not setuponly`,
+ * `except Exception`, `finally`, `for item in items`).
+ */
+function extractEnclosingCondition(callNode) {
+    const guards = [];
+    let child = callNode;
+    let cur = callNode.parent;
+    while (cur && !CALLABLE_BOUNDARY_TYPES.has(cur.type) && guards.length < 2) {
+        const t = cur.type;
+        if (t === "elif_clause") {
+            const cond = cur.childForFieldName("condition");
+            if (cond)
+                guards.push(compactCond(`elif ${cond.text}`));
+        }
+        else if (t === "else_clause") {
+            guards.push("else");
+        }
+        else if (t === "if_statement" || t === "if_expression") {
+            const alt = cur.childForFieldName("alternative");
+            if (alt && child === alt) {
+                if (alt.type !== "else_clause" && alt.type !== "elif_clause" && alt.type !== "if_statement" && alt.type !== "if_expression") {
+                    guards.push("else");
+                }
+            }
+            else {
+                const cond = cur.childForFieldName("condition");
+                if (cond && child !== cond) {
+                    const condText = cond.text.replace(/^\((.*)\)$/, "$1").trim();
+                    guards.push(compactCond(`if ${condText}`));
+                }
+            }
+        }
+        else if (t === "except_clause" || t === "catch_clause") {
+            const header = cur.text.split(/[:{]/)[0] ?? t;
+            guards.push(compactCond(header));
+        }
+        else if (t === "finally_clause") {
+            guards.push("finally");
+        }
+        else if (t === "for_statement" || t === "for_in_statement" || t === "for_expression") {
+            const header = cur.text.split(/[:{]/)[0] ?? "for";
+            guards.push(compactCond(header, 48));
+        }
+        else if (t === "while_statement" || t === "while_expression") {
+            const cond = cur.childForFieldName("condition");
+            if (cond && child !== cond) {
+                guards.push(compactCond(`while ${cond.text.replace(/^\((.*)\)$/, "$1").trim()}`, 48));
+            }
+        }
+        else if (t === "match_arm" || t === "case_clause" || t === "switch_case") {
+            const header = cur.text.split(/[:=>{]/)[0] ?? "case";
+            guards.push(compactCond(header, 48));
+        }
+        child = cur;
+        cur = cur.parent;
+    }
+    if (guards.length === 0)
+        return undefined;
+    return guards.reverse().join(" > ");
+}
 function extractSignature(node, lines) {
     const start = node.startPosition.row;
     const end = Math.min(node.endPosition.row, start + 3);
@@ -580,12 +662,14 @@ function walkTS(root, lines, symbols, imports, extendsList, calls) {
             case "new_expression": {
                 const fn = node.childForFieldName("function") ?? node.childForFieldName("constructor");
                 if (fn) {
+                    const cond = extractEnclosingCondition(node);
                     if (fn.type === "identifier") {
                         const isLocal = typeEnv.hasLocal(fn.text);
                         calls.push({
                             callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                             receiver: null,
                             ...(isLocal ? { calleeIsLocal: true } : {}),
+                            ...(cond ? { condition: cond } : {}),
                             callee: fn.text,
                             lineNumber: node.startPosition.row + 1,
                         });
@@ -600,6 +684,7 @@ function walkTS(root, lines, symbols, imports, extendsList, calls) {
                                 callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                                 receiver: rec,
                                 ...(recType ? { receiverType: recType } : {}),
+                                ...(cond ? { condition: cond } : {}),
                                 callee: prop.text,
                                 lineNumber: node.startPosition.row + 1,
                             });
@@ -866,12 +951,14 @@ function walkPython(root, lines, symbols, imports, extendsList, calls) {
             case "call": {
                 const fn = node.childForFieldName("function");
                 if (fn) {
+                    const cond = extractEnclosingCondition(node);
                     if (fn.type === "identifier") {
                         const isLocal = typeEnv.hasLocal(fn.text);
                         calls.push({
                             callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                             receiver: null,
                             ...(isLocal ? { calleeIsLocal: true } : {}),
+                            ...(cond ? { condition: cond } : {}),
                             callee: fn.text,
                             lineNumber: node.startPosition.row + 1,
                         });
@@ -880,14 +967,19 @@ function walkPython(root, lines, symbols, imports, extendsList, calls) {
                         const obj = fn.childForFieldName("object");
                         const attr = fn.childForFieldName("attribute");
                         if (attr) {
-                            const rec = obj?.type === "identifier" ? obj.text : null;
-                            const recType = rec && rec !== "self" && rec !== "cls"
+                            const rec = obj?.type === "identifier"
+                                ? obj.text
+                                : obj?.type === "attribute" && /^[A-Za-z_][A-Za-z0-9_.]*$/.test(obj.text)
+                                    ? obj.text.slice(0, 48)
+                                    : null;
+                            const recType = rec && rec !== "self" && rec !== "cls" && !rec.includes(".")
                                 ? (typeEnv.lookup(rec) ?? (isPascalTypeName(rec) ? rec : null))
                                 : null;
                             calls.push({
                                 callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                                 receiver: rec,
                                 ...(recType ? { receiverType: recType } : {}),
+                                ...(cond ? { condition: cond } : {}),
                                 callee: attr.text,
                                 lineNumber: node.startPosition.row + 1,
                             });
@@ -1126,12 +1218,14 @@ function walkGo(root, lines, symbols, imports, extendsList, calls) {
             }
             case "call_expression": {
                 const fn = node.childForFieldName("function");
+                const cond = extractEnclosingCondition(node);
                 if (fn?.type === "identifier") {
                     const isLocal = typeEnv.hasLocal(fn.text);
                     calls.push({
                         callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                         receiver: null,
                         ...(isLocal ? { calleeIsLocal: true } : {}),
+                        ...(cond ? { condition: cond } : {}),
                         callee: fn.text,
                         lineNumber: node.startPosition.row + 1,
                     });
@@ -1148,6 +1242,7 @@ function walkGo(root, lines, symbols, imports, extendsList, calls) {
                             callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                             receiver,
                             ...(recType ? { receiverType: recType } : {}),
+                            ...(cond ? { condition: cond } : {}),
                             callee: field.text,
                             lineNumber: node.startPosition.row + 1,
                         });
@@ -1348,12 +1443,14 @@ function walkRust(root, lines, symbols, imports, extendsList, calls) {
             }
             case "call_expression": {
                 const fn = node.childForFieldName("function");
+                const cond = extractEnclosingCondition(node);
                 if (fn?.type === "identifier") {
                     const isLocal = typeEnv.hasLocal(fn.text);
                     calls.push({
                         callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                         receiver: null,
                         ...(isLocal ? { calleeIsLocal: true } : {}),
+                        ...(cond ? { condition: cond } : {}),
                         callee: fn.text,
                         lineNumber: node.startPosition.row + 1,
                     });
@@ -1368,6 +1465,7 @@ function walkRust(root, lines, symbols, imports, extendsList, calls) {
                             callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                             receiver: rec,
                             ...(recType ? { receiverType: recType } : {}),
+                            ...(cond ? { condition: cond } : {}),
                             callee: field.text,
                             lineNumber: node.startPosition.row + 1,
                         });
@@ -1387,6 +1485,7 @@ function walkRust(root, lines, symbols, imports, extendsList, calls) {
                         callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                         receiver,
                         ...(recType ? { receiverType: recType } : {}),
+                        ...(cond ? { condition: cond } : {}),
                         callee,
                         lineNumber: node.startPosition.row + 1,
                     });
@@ -1518,7 +1617,7 @@ function walkGeneric(root, lines, symbols, imports, extendsList, calls) {
 }
 // ─── Public Entry Point ─────────────────────────────────────────────
 /** Bump whenever parser extraction semantics change so CAS invalidates cleanly. */
-export const PARSER_VERSION = "v2.3";
+export const PARSER_VERSION = "v2.4";
 /**
  * Deterministic CAS cache key incorporating parser version, grammar language,
  * and raw file bytes. Prevents cross-language collisions (e.g. renaming

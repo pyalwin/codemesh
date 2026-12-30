@@ -4,14 +4,14 @@
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { formatAtlas, formatGraph, formatLocate, formatNotesList, formatOutline, formatPinResult, formatTxDiff, formatTxStatus, } from "./format/compact-text.js";
+import { formatAtlas, formatGraph, formatInvestigate, formatLocate, formatNotesList, formatOutline, formatPinResult, formatTxDiff, formatTxStatus, } from "./format/compact-text.js";
 function text(content) {
     return { content: [{ type: "text", text: content }] };
 }
 export function createServer(engine) {
     const server = new McpServer({
         name: "codemesh",
-        version: "2.2.0",
+        version: "2.3.0",
     });
     // 1. Macro topology
     server.tool("codemesh_atlas", "Repo/dir map: modules, hubs, top symbol spans, imports, co-changes.", {
@@ -49,16 +49,26 @@ export function createServer(engine) {
         maxBytes: z.number().int().min(512).max(131072).optional(),
     }, async (args) => text(formatOutline(engine.outline(args), args.maxBytes)));
     // 4. Multi-hop relational dependency & call flow (clamps depth > 3 instead of erroring)
-    server.tool("codemesh_graph", "Callers, callees, imports, extends, and co-changes around a file or symbol (depth clamped to max 3; production-first, skips overload stubs).", {
+    server.tool("codemesh_graph", "Callers, callees (with callsites & conditions), imports, extends, and co-changes (depth clamped to max 3; production-first, non-expanding inferred).", {
         target: z.string().min(1),
         direction: z.enum(["out", "in", "both"]).optional(),
         depth: z.number().int().min(1).optional(),
         edgeTypes: z.array(z.enum(["imports", "extends", "calls", "co_changes"])).optional(),
         includeTests: z.boolean().optional(),
+        expandInferred: z.boolean().optional(),
         asOfTx: z.number().int().min(1).optional(),
         sessionId: z.string().optional(),
         maxBytes: z.number().int().min(512).max(131072).optional(),
     }, async (args) => text(formatGraph(engine.graph(args), args.maxBytes)));
+    // 5. Source-backed, session-deduplicated behavioral investigation
+    server.tool("codemesh_investigate", "One-shot source-backed dossier: numbered source (session-deduplicated via MVCC read ledger), resolved deps with callsites & conditions, relevant tests, and explicitly unresolved calls.", {
+        target: z.string().min(1),
+        intent: z.enum(["modify", "understand", "debug"]).optional(),
+        budget: z.number().int().min(512).max(65536).optional(),
+        depth: z.number().int().min(1).max(2).optional(),
+        asOfTx: z.number().int().min(1).optional(),
+        sessionId: z.string().optional(),
+    }, async (args) => text(formatInvestigate(engine.investigate(args), args.budget)));
     // 5. MVCC transaction status & structural delta
     server.tool("codemesh_tx", "MVCC tx status or structural diff (MODIFIED bodies with inline preview vs MOVED line shifts).", {
         action: z.enum(["status", "diff"]),

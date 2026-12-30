@@ -6,7 +6,7 @@
 
 import type { CodeMeshStore } from "../engine/mvcc.js";
 import type { SyncEngine } from "../engine/sync.js";
-import type { EdgeConfidence, EdgeType, ResolvedNote, SymbolKind, TxFile, TxSymbol } from "../engine/types.js";
+import type { CallSite, EdgeConfidence, EdgeType, ResolvedNote, SymbolKind, TxFile, TxSymbol } from "../engine/types.js";
 import { isTestPath } from "../indexer/call-binder.js";
 
 export interface GraphInput {
@@ -17,6 +17,8 @@ export interface GraphInput {
   edgeTypes?: EdgeType[];
   /** Include test/spec/fixture files in graph hops. Defaults to false for production targets, true for test targets. */
   includeTests?: boolean;
+  /** Allow BFS traversal to expand through speculative `inferred` edges (default: false). */
+  expandInferred?: boolean;
   asOfTx?: number;
   sessionId?: string;
   maxBytes?: number;
@@ -26,6 +28,7 @@ export interface GraphHop {
   depth: number;
   direction: "out" | "in";
   edgeType: EdgeType;
+  /** Path-propagated confidence: any hop reached through an `inferred` ancestor is marked `inferred`. */
   confidence: EdgeConfidence;
   fromId: string;
   nodeId: string;
@@ -36,6 +39,7 @@ export interface GraphHop {
   lineEnd?: number;
   signature?: string;
   callLine?: number;
+  callsites?: CallSite[];
 }
 
 export interface GraphOutput {
@@ -96,7 +100,7 @@ function disambiguateSameFileOverloads(candidates: TxSymbol[]): { sym: TxSymbol;
   return null;
 }
 
-function resolveTarget(
+export function resolveGraphTarget(
   store: CodeMeshStore,
   rawTarget: string,
   txId: number,
@@ -165,6 +169,27 @@ function resolveTarget(
   return { kind: "not_found" };
 }
 
+function extractCallSites(data: Record<string, unknown> | null): CallSite[] | undefined {
+  if (!data) return undefined;
+  if (Array.isArray(data.callsites) && data.callsites.length > 0) {
+    const sites: CallSite[] = [];
+    for (const raw of data.callsites) {
+      if (raw && typeof raw === "object" && typeof (raw as { line?: unknown }).line === "number") {
+        const s = raw as { line: number; condition?: unknown };
+        sites.push({
+          line: s.line,
+          ...(typeof s.condition === "string" && s.condition ? { condition: s.condition } : {}),
+        });
+      }
+    }
+    if (sites.length > 0) return sites;
+  }
+  if (typeof data.line === "number") {
+    return [{ line: data.line }];
+  }
+  return undefined;
+}
+
 export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphInput): GraphOutput {
   const txId = input.asOfTx !== undefined ? input.asOfTx : sync.ensureSynced();
   if (input.sessionId) store.touchSession(input.sessionId, txId);
@@ -173,7 +198,7 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
   const requestedDepth = input.depth ?? 2;
   const maxDepth = Math.max(1, Math.min(3, requestedDepth));
   const clampedDepthFrom = requestedDepth > 3 ? requestedDepth : undefined;
-  const resolved = resolveTarget(store, input.target, txId, input.includeTests !== true);
+  const resolved = resolveGraphTarget(store, input.target, txId, input.includeTests !== true);
 
   if (resolved.kind === "not_found") {
     return { txId, status: "not_found", target: input.target, outgoing: [], incoming: [], coChanges: [] };
@@ -200,6 +225,7 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
   const rootId = resolved.kind === "file" ? `file:${resolved.file.path}` : resolved.sym.id;
   const rootPath = resolved.kind === "file" ? resolved.file.path : resolved.sym.path;
   const includeTests = input.includeTests ?? isTestPath(rootPath);
+  const expandInferred = input.expandInferred ?? false;
   const allowedTypes: EdgeType[] =
     input.edgeTypes && input.edgeTypes.length > 0
       ? input.edgeTypes
@@ -233,23 +259,26 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
   const traverse = (dir: "out" | "in"): GraphHop[] => {
     const hops: GraphHop[] = [];
     const visited = new Set<string>([rootId]);
-    let frontier: string[] = [rootId];
+    let frontier: Array<{ id: string; pathConfidence: EdgeConfidence }> = [{ id: rootId, pathConfidence: "resolved" }];
     const MAX_HOPS = 40;
 
     for (let d = 1; d <= maxDepth && frontier.length > 0 && hops.length < MAX_HOPS; d++) {
-      const nextFrontier: string[] = [];
-      for (const curId of frontier) {
+      const nextFrontier: Array<{ id: string; pathConfidence: EdgeConfidence }> = [];
+      for (const cur of frontier) {
         const edges =
           dir === "out"
-            ? store.getEdges({ asOfTx: txId, fromId: curId, types: allowedTypes })
-            : store.getEdges({ asOfTx: txId, toId: curId, types: allowedTypes });
+            ? store.getEdges({ asOfTx: txId, fromId: cur.id, types: allowedTypes })
+            : store.getEdges({ asOfTx: txId, toId: cur.id, types: allowedTypes });
 
-        // Prioritize production neighbors before test neighbors, then `resolved` before `inferred`
+        // Prioritize production neighbors before test neighbors, then `resolved` before `inferred`, then call line order
         edges.sort((a, b) => {
           const aTest = isTestPath(dir === "out" ? a.toPath : a.fromPath) ? 1 : 0;
           const bTest = isTestPath(dir === "out" ? b.toPath : b.fromPath) ? 1 : 0;
           if (aTest !== bTest) return aTest - bTest;
           if (a.confidence !== b.confidence) return a.confidence === "resolved" ? -1 : 1;
+          const aLine = typeof a.data?.line === "number" ? a.data.line : Number.MAX_SAFE_INTEGER;
+          const bLine = typeof b.data?.line === "number" ? b.data.line : Number.MAX_SAFE_INTEGER;
+          if (aLine !== bLine) return aLine - bLine;
           return a.id.localeCompare(b.id);
         });
 
@@ -264,12 +293,16 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
           const info = describeNode(neighborId);
           if (!info) continue;
           visited.add(neighborId);
+          // Propagate confidence along the entire path: anything reached via an inferred ancestor is inferred
+          const effectiveConfidence: EdgeConfidence =
+            cur.pathConfidence === "inferred" || e.confidence === "inferred" ? "inferred" : "resolved";
+          const callsites = extractCallSites(e.data);
           hops.push({
             depth: d,
             direction: dir,
             edgeType: e.type,
-            confidence: e.confidence,
-            fromId: curId,
+            confidence: effectiveConfidence,
+            fromId: cur.id,
             nodeId: neighborId,
             path: info.path,
             name: info.name,
@@ -277,9 +310,13 @@ export function queryGraph(store: CodeMeshStore, sync: SyncEngine, input: GraphI
             lineStart: info.lineStart,
             lineEnd: info.lineEnd,
             signature: info.signature,
-            callLine: typeof e.data?.line === "number" ? e.data.line : undefined,
+            callLine: callsites?.[0]?.line ?? (typeof e.data?.line === "number" ? e.data.line : undefined),
+            ...(callsites ? { callsites } : {}),
           });
-          nextFrontier.push(neighborId);
+          // Never expand BFS through speculative inferred hops unless caller opts in
+          if (effectiveConfidence === "resolved" || expandInferred) {
+            nextFrontier.push({ id: neighborId, pathConfidence: effectiveConfidence });
+          }
           if (hops.length >= MAX_HOPS) break;
         }
         if (hops.length >= MAX_HOPS) break;
