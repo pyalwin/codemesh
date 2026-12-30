@@ -6,7 +6,8 @@
  */
 import { CodeMeshStore } from "./mvcc.js";
 import { SyncEngine, type SyncOptions, type SyncResult } from "./sync.js";
-import type { GcResult, ReadLedgerEntry, SessionRecord, TxDiff } from "./types.js";
+import type { GcResult, ObservationMeta, ObservationRecord, ObservationSlice, ReadLedgerEntry, SessionRecord, TxDiff } from "./types.js";
+import { ContextManager, type RecordObservationInput } from "../context/index.js";
 import { type AtlasInput, type AtlasOutput } from "../query/atlas.js";
 import { type LocateInput, type LocateOutput } from "../query/locate.js";
 import { type OutlineInput, type OutlineOutput } from "../query/outline.js";
@@ -45,8 +46,17 @@ export declare class CodeMeshEngine {
     recordRead(entry: Omit<ReadLedgerEntry, "readAt">): void;
     getReadLedger(sessionId: string): ReadLedgerEntry[];
     clearReadLedger(sessionId: string, path?: string): void;
+    context(sessionId: string): ContextManager;
+    recordObservation(sessionId: string, input: RecordObservationInput): ObservationRecord;
+    getObservation(sessionId: string, obsId: string, opts?: {
+        lineStart?: number;
+        maxLines?: number;
+        grep?: string;
+    }): ObservationSlice | null;
+    listObservations(sessionId: string, limit?: number): ObservationMeta[];
 }
 export * from "./types.js";
+export * from "../context/index.js";
 export type { SyncOptions, SyncResult } from "./sync.js";
 export type { AtlasInput, AtlasOutput } from "../query/atlas.js";
 export type { LocateInput, LocateOutput } from "../query/locate.js";

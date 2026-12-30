@@ -12,12 +12,18 @@
 import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { applySchema } from "./schema.js";
+import { OBS_ID_PLACEHOLDER } from "./types.js";
 import type {
   CasCall,
   CasExtends,
   CasFileFacts,
   CasImport,
   CasSymbol,
+  CompressedObservationSummary,
+  ContextEntryKind,
+  ContextEntryRecord,
+  ContextEntryStatus,
+  ContextStateRecord,
   EdgeConfidence,
   EdgeType,
   FileDelta,
@@ -25,6 +31,10 @@ import type {
   MemoryNote,
   NoteDelta,
   NoteStatus,
+  ObservationKind,
+  ObservationMeta,
+  ObservationRecord,
+  ObservationSlice,
   ReadLedgerEntry,
   ResolvedNote,
   SessionRecord,
@@ -36,6 +46,8 @@ import type {
   TxKind,
   TxRecord,
   TxSymbol,
+  WorkingSetItem,
+  WorkingSetState,
 } from "./types.js";
 
 function pathBoundaryClause(column: string, prefix: string): { sql: string; exact: string; start: string; end: string } {
@@ -1226,6 +1238,579 @@ export class CodeMeshStore {
            delivered_at = excluded.delivered_at`,
       )
       .run(sessionId, targetId, intent, metadataHash, txId, now);
+  }
+
+  private ensureSession(sessionId: string, txId: number): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO sessions (session_id, last_seen_tx, context_epoch, active, updated_at)
+         VALUES (?, ?, 'default', 1, ?)`,
+      )
+      .run(sessionId, txId, now);
+  }
+
+  // ─── External Observation Archive & Context Manager (v2.5) ────────
+
+  insertObservation(input: {
+    sessionId: string;
+    txId: number;
+    kind: ObservationKind;
+    command?: string | null;
+    rawText: string;
+    summaryText: string;
+    summaryJson: CompressedObservationSummary;
+  }): ObservationRecord {
+    return this.runAtomic(() => {
+      this.ensureSession(input.sessionId, input.txId);
+      const seqRow = this.db
+        .prepare("SELECT MAX(seq) AS max_seq FROM observations WHERE session_id = ?")
+        .get(input.sessionId) as { max_seq: number | null };
+      const seq = (seqRow.max_seq ?? 0) + 1;
+      const obsId = `obs-${String(seq).padStart(4, "0")}`;
+      const now = new Date().toISOString();
+
+      const summaryText = input.summaryText.replaceAll(OBS_ID_PLACEHOLDER, obsId);
+      const summaryJson: CompressedObservationSummary = {
+        ...input.summaryJson,
+        archiveRef: input.summaryJson.archiveRef.replaceAll(OBS_ID_PLACEHOLDER, obsId),
+        failureGroups: input.summaryJson.failureGroups.map((g) => ({
+          ...g,
+          sample: g.sample.replaceAll(OBS_ID_PLACEHOLDER, obsId),
+        })),
+      };
+      const rawBytes = Buffer.byteLength(input.rawText, "utf-8");
+      const summaryBytes = Buffer.byteLength(summaryText, "utf-8");
+      const command = input.command ?? null;
+
+      this.db
+        .prepare(
+          `INSERT INTO observations (
+             session_id, obs_id, seq, tx_id, kind, command,
+             raw_text, raw_bytes, summary_text, summary_json, summary_bytes, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.sessionId,
+          obsId,
+          seq,
+          input.txId,
+          input.kind,
+          command,
+          input.rawText,
+          rawBytes,
+          summaryText,
+          JSON.stringify(summaryJson),
+          summaryBytes,
+          now,
+        );
+
+      return {
+        obsId,
+        sessionId: input.sessionId,
+        seq,
+        txId: input.txId,
+        kind: input.kind,
+        command,
+        rawText: input.rawText,
+        rawBytes,
+        summaryText,
+        summaryJson,
+        summaryBytes,
+        createdAt: now,
+      };
+    });
+  }
+
+  getObservation(sessionId: string, obsId: string): ObservationRecord | null {
+    const r = this.db
+      .prepare(
+        `SELECT session_id, obs_id, seq, tx_id, kind, command,
+                raw_text, raw_bytes, summary_text, summary_json, summary_bytes, created_at
+         FROM observations WHERE session_id = ? AND obs_id = ?`,
+      )
+      .get(sessionId, obsId) as
+      | {
+          session_id: string;
+          obs_id: string;
+          seq: number;
+          tx_id: number;
+          kind: ObservationKind;
+          command: string | null;
+          raw_text: string;
+          raw_bytes: number;
+          summary_text: string;
+          summary_json: string;
+          summary_bytes: number;
+          created_at: string;
+        }
+      | undefined;
+    if (!r) return null;
+    return {
+      obsId: r.obs_id,
+      sessionId: r.session_id,
+      seq: r.seq,
+      txId: r.tx_id,
+      kind: r.kind,
+      command: r.command,
+      rawText: r.raw_text,
+      rawBytes: r.raw_bytes,
+      summaryText: r.summary_text,
+      summaryJson: JSON.parse(r.summary_json) as CompressedObservationSummary,
+      summaryBytes: r.summary_bytes,
+      createdAt: r.created_at,
+    };
+  }
+
+  getObservationSlice(
+    sessionId: string,
+    obsId: string,
+    lineStart = 1,
+    maxLines = 200,
+    grep?: string,
+  ): ObservationSlice | null {
+    const rec = this.getObservation(sessionId, obsId);
+    if (!rec) return null;
+    let allLines = rec.rawText.split(/\r?\n/);
+    if (grep) {
+      const needle = grep.toLowerCase();
+      allLines = allLines
+        .map((line, i) => `${i + 1}: ${line}`)
+        .filter((line) => line.toLowerCase().includes(needle));
+    }
+    const totalLines = allLines.length;
+    const start = Math.max(1, Math.min(totalLines === 0 ? 1 : totalLines, lineStart));
+    const count = Math.max(1, maxLines);
+    const end = totalLines === 0 ? 0 : Math.min(totalLines, start + count - 1);
+    const slice = totalLines === 0 ? [] : allLines.slice(start - 1, end);
+    const text = grep ? slice.join("\n") : slice.map((l, i) => `${start + i}: ${l}`).join("\n");
+    return {
+      obsId: rec.obsId,
+      sessionId: rec.sessionId,
+      kind: rec.kind,
+      command: rec.command,
+      txId: rec.txId,
+      rawBytes: rec.rawBytes,
+      summaryBytes: rec.summaryBytes,
+      totalLines,
+      lineStart: totalLines === 0 ? 0 : start,
+      lineEnd: end,
+      text,
+      hasMore: end < totalLines,
+    };
+  }
+
+  listObservations(sessionId: string, limit = 50): ObservationMeta[] {
+    const rows = this.db
+      .prepare(
+        `SELECT session_id, obs_id, seq, tx_id, kind, command,
+                raw_bytes, summary_text, summary_json, summary_bytes, created_at
+         FROM observations
+         WHERE session_id = ?
+         ORDER BY seq DESC
+         LIMIT ?`,
+      )
+      .all(sessionId, Math.max(1, limit)) as Array<{
+      session_id: string;
+      obs_id: string;
+      seq: number;
+      tx_id: number;
+      kind: ObservationKind;
+      command: string | null;
+      raw_bytes: number;
+      summary_text: string;
+      summary_json: string;
+      summary_bytes: number;
+      created_at: string;
+    }>;
+    return rows.reverse().map((r) => ({
+      obsId: r.obs_id,
+      sessionId: r.session_id,
+      seq: r.seq,
+      txId: r.tx_id,
+      kind: r.kind,
+      command: r.command,
+      rawBytes: r.raw_bytes,
+      summaryText: r.summary_text,
+      summaryJson: JSON.parse(r.summary_json) as CompressedObservationSummary,
+      summaryBytes: r.summary_bytes,
+      createdAt: r.created_at,
+    }));
+  }
+
+  getContextState(sessionId: string): ContextStateRecord | null {
+    const r = this.db
+      .prepare(
+        `SELECT session_id, task_prompt, system_rules, atlas_snapshot,
+                checkpoint_text, checkpoint_turn, checkpoint_tx, turn_count,
+                l1_budget, l2_budget, l3_budget, updated_at
+         FROM context_state WHERE session_id = ?`,
+      )
+      .get(sessionId) as
+      | {
+          session_id: string;
+          task_prompt: string;
+          system_rules: string;
+          atlas_snapshot: string;
+          checkpoint_text: string;
+          checkpoint_turn: number;
+          checkpoint_tx: number;
+          turn_count: number;
+          l1_budget: number;
+          l2_budget: number;
+          l3_budget: number;
+          updated_at: string;
+        }
+      | undefined;
+    if (!r) return null;
+    return {
+      sessionId: r.session_id,
+      taskPrompt: r.task_prompt,
+      systemRules: r.system_rules,
+      atlasSnapshot: r.atlas_snapshot,
+      checkpointText: r.checkpoint_text,
+      checkpointTurn: r.checkpoint_turn,
+      checkpointTx: r.checkpoint_tx,
+      turnCount: r.turn_count,
+      l1Budget: r.l1_budget,
+      l2Budget: r.l2_budget,
+      l3Budget: r.l3_budget,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  upsertContextState(input: Omit<ContextStateRecord, "updatedAt">): ContextStateRecord {
+    const now = new Date().toISOString();
+    this.ensureSession(input.sessionId, input.checkpointTx);
+    this.db
+      .prepare(
+        `INSERT INTO context_state (
+           session_id, task_prompt, system_rules, atlas_snapshot,
+           checkpoint_text, checkpoint_turn, checkpoint_tx, turn_count,
+           l1_budget, l2_budget, l3_budget, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           task_prompt = excluded.task_prompt,
+           system_rules = excluded.system_rules,
+           atlas_snapshot = excluded.atlas_snapshot,
+           checkpoint_text = excluded.checkpoint_text,
+           checkpoint_turn = excluded.checkpoint_turn,
+           checkpoint_tx = excluded.checkpoint_tx,
+           turn_count = excluded.turn_count,
+           l1_budget = excluded.l1_budget,
+           l2_budget = excluded.l2_budget,
+           l3_budget = excluded.l3_budget,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.sessionId,
+        input.taskPrompt,
+        input.systemRules,
+        input.atlasSnapshot,
+        input.checkpointText,
+        input.checkpointTurn,
+        input.checkpointTx,
+        input.turnCount,
+        input.l1Budget,
+        input.l2Budget,
+        input.l3Budget,
+        now,
+      );
+    return { ...input, updatedAt: now };
+  }
+
+  updateContextCheckpoint(
+    sessionId: string,
+    checkpointText: string,
+    checkpointTurn: number,
+    checkpointTx: number,
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE context_state
+         SET checkpoint_text = ?, checkpoint_turn = ?, checkpoint_tx = ?, updated_at = ?
+         WHERE session_id = ?`,
+      )
+      .run(checkpointText, checkpointTurn, checkpointTx, now, sessionId);
+  }
+
+  incrementContextTurn(sessionId: string): number {
+    const now = new Date().toISOString();
+    this.db
+      .prepare("UPDATE context_state SET turn_count = turn_count + 1, updated_at = ? WHERE session_id = ?")
+      .run(now, sessionId);
+    const row = this.db
+      .prepare("SELECT turn_count FROM context_state WHERE session_id = ?")
+      .get(sessionId) as { turn_count: number } | undefined;
+    return row?.turn_count ?? 0;
+  }
+
+  insertContextEntry(input: {
+    sessionId: string;
+    kind: ContextEntryKind;
+    content: string;
+    status?: ContextEntryStatus;
+    createdTurn: number;
+    createdTx: number;
+  }): ContextEntryRecord {
+    this.ensureSession(input.sessionId, input.createdTx);
+    const now = new Date().toISOString();
+    const status = input.status ?? "active";
+    const info = this.db
+      .prepare(
+        `INSERT INTO context_entries (
+           session_id, kind, content, status, created_turn, updated_turn, created_tx, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(input.sessionId, input.kind, input.content, status, input.createdTurn, input.createdTurn, input.createdTx, now);
+    return {
+      entryId: Number(info.lastInsertRowid),
+      sessionId: input.sessionId,
+      kind: input.kind,
+      content: input.content,
+      status,
+      createdTurn: input.createdTurn,
+      updatedTurn: input.createdTurn,
+      createdTx: input.createdTx,
+      createdAt: now,
+    };
+  }
+
+  updateContextEntryStatus(
+    sessionId: string,
+    entryId: number,
+    status: ContextEntryStatus,
+    updatedTurn: number,
+  ): ContextEntryRecord | null {
+    const res = this.db
+      .prepare("UPDATE context_entries SET status = ?, updated_turn = ? WHERE session_id = ? AND entry_id = ?")
+      .run(status, updatedTurn, sessionId, entryId);
+    if (res.changes === 0) return null;
+    const r = this.db
+      .prepare(
+        `SELECT entry_id, session_id, kind, content, status, created_turn, updated_turn, created_tx, created_at
+         FROM context_entries WHERE session_id = ? AND entry_id = ?`,
+      )
+      .get(sessionId, entryId) as {
+      entry_id: number;
+      session_id: string;
+      kind: ContextEntryKind;
+      content: string;
+      status: ContextEntryStatus;
+      created_turn: number;
+      updated_turn: number;
+      created_tx: number;
+      created_at: string;
+    };
+    return {
+      entryId: r.entry_id,
+      sessionId: r.session_id,
+      kind: r.kind,
+      content: r.content,
+      status: r.status,
+      createdTurn: r.created_turn,
+      updatedTurn: r.updated_turn,
+      createdTx: r.created_tx,
+      createdAt: r.created_at,
+    };
+  }
+
+  listContextEntries(
+    sessionId: string,
+    opts: { kind?: ContextEntryKind; status?: ContextEntryStatus } = {},
+  ): ContextEntryRecord[] {
+    const clauses = ["session_id = ?"];
+    const params: unknown[] = [sessionId];
+    if (opts.kind) {
+      clauses.push("kind = ?");
+      params.push(opts.kind);
+    }
+    if (opts.status) {
+      clauses.push("status = ?");
+      params.push(opts.status);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT entry_id, session_id, kind, content, status, created_turn, updated_turn, created_tx, created_at
+         FROM context_entries
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY entry_id ASC`,
+      )
+      .all(...params) as Array<{
+      entry_id: number;
+      session_id: string;
+      kind: ContextEntryKind;
+      content: string;
+      status: ContextEntryStatus;
+      created_turn: number;
+      updated_turn: number;
+      created_tx: number;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      entryId: r.entry_id,
+      sessionId: r.session_id,
+      kind: r.kind,
+      content: r.content,
+      status: r.status,
+      createdTurn: r.created_turn,
+      updatedTurn: r.updated_turn,
+      createdTx: r.created_tx,
+      createdAt: r.created_at,
+    }));
+  }
+
+  upsertWorkingSetItem(input: Omit<WorkingSetItem, "updatedAt">): WorkingSetItem {
+    this.ensureSession(input.sessionId, input.addedTx);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO working_set (
+           session_id, target, path, symbol_id, line_start, line_end, content_hash,
+           pinned, state, added_turn, last_used_turn, evicted_turn, evicted_tx, added_tx, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id, target) DO UPDATE SET
+           path = excluded.path,
+           symbol_id = excluded.symbol_id,
+           line_start = excluded.line_start,
+           line_end = excluded.line_end,
+           content_hash = excluded.content_hash,
+           pinned = excluded.pinned,
+           state = excluded.state,
+           added_turn = excluded.added_turn,
+           last_used_turn = excluded.last_used_turn,
+           evicted_turn = excluded.evicted_turn,
+           evicted_tx = excluded.evicted_tx,
+           added_tx = excluded.added_tx,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.sessionId,
+        input.target,
+        input.path,
+        input.symbolId,
+        input.lineStart,
+        input.lineEnd,
+        input.contentHash,
+        input.pinned ? 1 : 0,
+        input.state,
+        input.addedTurn,
+        input.lastUsedTurn,
+        input.evictedTurn,
+        input.evictedTx,
+        input.addedTx,
+        now,
+      );
+    return { ...input, updatedAt: now };
+  }
+
+  getWorkingSetItem(sessionId: string, target: string): WorkingSetItem | null {
+    const r = this.db
+      .prepare(
+        `SELECT session_id, target, path, symbol_id, line_start, line_end, content_hash,
+                pinned, state, added_turn, last_used_turn, evicted_turn, evicted_tx, added_tx, updated_at
+         FROM working_set WHERE session_id = ? AND target = ?`,
+      )
+      .get(sessionId, target) as
+      | {
+          session_id: string;
+          target: string;
+          path: string;
+          symbol_id: string | null;
+          line_start: number;
+          line_end: number;
+          content_hash: string;
+          pinned: number;
+          state: WorkingSetState;
+          added_turn: number;
+          last_used_turn: number;
+          evicted_turn: number | null;
+          evicted_tx: number | null;
+          added_tx: number;
+          updated_at: string;
+        }
+      | undefined;
+    if (!r) return null;
+    return {
+      sessionId: r.session_id,
+      target: r.target,
+      path: r.path,
+      symbolId: r.symbol_id,
+      lineStart: r.line_start,
+      lineEnd: r.line_end,
+      contentHash: r.content_hash,
+      pinned: r.pinned === 1,
+      state: r.state,
+      addedTurn: r.added_turn,
+      lastUsedTurn: r.last_used_turn,
+      evictedTurn: r.evicted_turn,
+      evictedTx: r.evicted_tx,
+      addedTx: r.added_tx,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  listWorkingSet(sessionId: string, state?: WorkingSetState): WorkingSetItem[] {
+    const sql = state
+      ? `SELECT session_id, target, path, symbol_id, line_start, line_end, content_hash,
+                pinned, state, added_turn, last_used_turn, evicted_turn, evicted_tx, added_tx, updated_at
+         FROM working_set WHERE session_id = ? AND state = ?
+         ORDER BY pinned DESC, last_used_turn DESC, target ASC`
+      : `SELECT session_id, target, path, symbol_id, line_start, line_end, content_hash,
+                pinned, state, added_turn, last_used_turn, evicted_turn, evicted_tx, added_tx, updated_at
+         FROM working_set WHERE session_id = ?
+         ORDER BY pinned DESC, last_used_turn DESC, target ASC`;
+    const rows = (state ? this.db.prepare(sql).all(sessionId, state) : this.db.prepare(sql).all(sessionId)) as Array<{
+      session_id: string;
+      target: string;
+      path: string;
+      symbol_id: string | null;
+      line_start: number;
+      line_end: number;
+      content_hash: string;
+      pinned: number;
+      state: WorkingSetState;
+      added_turn: number;
+      last_used_turn: number;
+      evicted_turn: number | null;
+      evicted_tx: number | null;
+      added_tx: number;
+      updated_at: string;
+    }>;
+    return rows.map((r) => ({
+      sessionId: r.session_id,
+      target: r.target,
+      path: r.path,
+      symbolId: r.symbol_id,
+      lineStart: r.line_start,
+      lineEnd: r.line_end,
+      contentHash: r.content_hash,
+      pinned: r.pinned === 1,
+      state: r.state,
+      addedTurn: r.added_turn,
+      lastUsedTurn: r.last_used_turn,
+      evictedTurn: r.evicted_turn,
+      evictedTx: r.evicted_tx,
+      addedTx: r.added_tx,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  markWorkingSetEvicted(sessionId: string, target: string, evictedTurn: number, evictedTx: number): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE working_set
+         SET state = 'evicted', pinned = 0, evicted_turn = ?, evicted_tx = ?, updated_at = ?
+         WHERE session_id = ? AND target = ?`,
+      )
+      .run(evictedTurn, evictedTx, now, sessionId, target);
+    return res.changes > 0;
+  }
+
+  removeWorkingSetItem(sessionId: string, target: string): boolean {
+    return this.db.prepare("DELETE FROM working_set WHERE session_id = ? AND target = ?").run(sessionId, target).changes > 0;
   }
 
   // ─── Materialized View Cache ──────────────────────────────────────

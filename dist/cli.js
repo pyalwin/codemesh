@@ -8,17 +8,17 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CodeMeshEngine } from "./engine/index.js";
+import { CodeMeshEngine, } from "./engine/index.js";
 import { handleReadHook } from "./harness/read-hook.js";
 import { formatAtlas, formatGraph, formatInvestigate, formatLocate, formatNotesList, formatOutline, formatPinResult, formatRead, formatRecordRead, formatTxDiff, formatTxStatus, } from "./format/compact-text.js";
 function readVersion() {
     try {
         const here = dirname(fileURLToPath(import.meta.url));
         const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf-8"));
-        return pkg.version ?? "2.4.0";
+        return pkg.version ?? "2.5.0";
     }
     catch {
-        return "2.4.0";
+        return "2.5.0";
     }
 }
 function printHelp() {
@@ -41,6 +41,24 @@ Usage:
                                                         Session-deduplicated numbered file/range/symbol reader sharing the MVCC read ledger
   codemesh session record-read <target...> --session ID [--json]
                                                         Register externally read file/range spans (e.g. from cat/sed) into the session read ledger
+  codemesh obs record --session ID [--kind K] [--cmd STR] [--exit N] [--file P | --text STR] [--max-bytes N] [--json]
+                                                        Archive raw command/test/build output (or stdin) and return deterministic summary + obs-XXXX handle
+  codemesh obs get <obsId> --session ID [--from-line N] [--max-lines N] [--grep STR] [--json]
+                                                        Retrieve numbered lines (or filtered matches) from an archived observation
+  codemesh obs list --session ID [--limit N] [--json]   List archived observations with compression stats
+  codemesh context init --session ID --task STR [--rules STR] [--l1-budget N] [--l2-budget N] [--l3-budget N] [--force] [--json]
+                                                        Initialize a 3-layer prefix-cache-safe working context (L1 frozen, L2 checkpointed, L3 active)
+  codemesh context add --session ID --kind decision|constraint|subtask|rejected <content...> [--json]
+                                                        Record a structured decision, constraint, subtask, or rejected approach
+  codemesh context done --session ID <entryId> [--status done|superseded|active] [--json]
+                                                        Update a context entry status
+  codemesh context focus --session ID <target> [--pin] [--json]
+                                                        Add/refresh exact source lines in the active working set
+  codemesh context evict --session ID <target> [--json] Evict a source target to a hash-checked pointer
+  codemesh context checkpoint --session ID [--force] [--interval N] [--json]
+                                                        Consolidate entries, evicted pointers, and observation index into Layer 2
+  codemesh context build --session ID [--advance-turn] [--force-checkpoint] [--checkpoint-interval N] [--json]
+                                                        Reconstruct the bounded 3-layer context (emits prefixHash and budget stats in --json)
   codemesh tx status [--session ID] [--json]            Show MVCC HEAD, sessions, and tx log
   codemesh tx diff [--since-tx N] [--to-tx N] [--path P] [--no-body] [--session ID] [--json]
                                                         Exact MVCC structural diff (modified vs moved)
@@ -68,6 +86,9 @@ function parseArgs(argv) {
         "expand-class",
         "include-tests",
         "expand-inferred",
+        "pin",
+        "force-checkpoint",
+        "advance-turn",
         "help",
         "version",
         "v",
@@ -129,12 +150,12 @@ function getInt(flags, key) {
 function main() {
     const { positionals, flags } = parseArgs(process.argv.slice(2));
     const cmd = positionals[0];
-    if (!cmd || cmd === "help" || flags.has("help") || flags.has("h")) {
-        printHelp();
-        return;
-    }
     if (cmd === "version" || flags.has("version") || flags.has("v")) {
         console.log(`codemesh ${readVersion()}`);
+        return;
+    }
+    if (!cmd || cmd === "help" || flags.has("help") || flags.has("h")) {
+        printHelp();
         return;
     }
     if (cmd === "hook") {
@@ -345,6 +366,156 @@ function main() {
                 }
                 else {
                     throw new Error(`Unknown session subcommand: ${sub ?? ""} (expected 'record-read' or 'clear')`);
+                }
+                break;
+            }
+            case "obs": {
+                const sub = positionals[1];
+                const sessionId = getStr(flags, "session");
+                if (!sessionId)
+                    throw new Error("Usage: codemesh obs <record|get|list> --session ID ...");
+                if (sub === "record") {
+                    const filePath = getStr(flags, "file");
+                    const textArg = getStr(flags, "text");
+                    let rawText;
+                    if (filePath !== undefined) {
+                        rawText = readFileSync(filePath, "utf-8");
+                    }
+                    else if (textArg !== undefined) {
+                        rawText = textArg;
+                    }
+                    else {
+                        rawText = readFileSync(0, "utf-8");
+                    }
+                    const rec = engine.recordObservation(sessionId, {
+                        kind: getStr(flags, "kind"),
+                        command: getStr(flags, "cmd"),
+                        exitCode: getInt(flags, "exit"),
+                        rawText,
+                        maxSummaryBytes: getInt(flags, "max-bytes"),
+                    });
+                    const deltaPct = rec.rawBytes > 0 ? (1 - rec.summaryBytes / rec.rawBytes) * 100 : 0;
+                    const savedPct = Number(deltaPct.toFixed(1));
+                    const deltaLabel = deltaPct >= 0 ? `${deltaPct.toFixed(1)}% saved` : `+${Math.abs(deltaPct).toFixed(1)}% overhead`;
+                    emit({
+                        obsId: rec.obsId,
+                        sessionId: rec.sessionId,
+                        kind: rec.kind,
+                        txId: rec.txId,
+                        rawBytes: rec.rawBytes,
+                        summaryBytes: rec.summaryBytes,
+                        reductionPct: savedPct,
+                        summaryText: rec.summaryText,
+                        summaryJson: rec.summaryJson,
+                    }, `${rec.summaryText}\n[archived ${rec.rawBytes}B -> ${rec.summaryBytes}B (${deltaLabel})]`);
+                }
+                else if (sub === "get") {
+                    const obsId = positionals[2];
+                    if (!obsId)
+                        throw new Error("Usage: codemesh obs get <obsId> --session ID [--from-line N] [--max-lines N] [--grep STR]");
+                    const slice = engine.getObservation(sessionId, obsId, {
+                        lineStart: getInt(flags, "from-line") ?? 1,
+                        maxLines: getInt(flags, "max-lines") ?? 200,
+                        grep: getStr(flags, "grep"),
+                    });
+                    if (!slice)
+                        throw new Error(`Observation "${obsId}" not found in session "${sessionId}".`);
+                    const header = `[${slice.obsId} ${slice.kind} tx:${slice.txId} L${slice.lineStart}-${slice.lineEnd}/${slice.totalLines} raw:${slice.rawBytes}B${slice.hasMore ? " more" : ""}]`;
+                    emit(slice, `${header}\n${slice.text}`);
+                }
+                else if (sub === "list") {
+                    const list = engine.listObservations(sessionId, getInt(flags, "limit") ?? 50);
+                    const text = list.length === 0
+                        ? `no observations for session:${sessionId}`
+                        : list
+                            .map((o) => {
+                            const deltaPct = o.rawBytes > 0 ? (1 - o.summaryBytes / o.rawBytes) * 100 : 0;
+                            const badge = deltaPct >= 0 ? `-${deltaPct.toFixed(1)}%` : `+${Math.abs(deltaPct).toFixed(1)}%`;
+                            return `${o.obsId} [tx:${o.txId}] ${o.kind} ${o.summaryJson.status} ${o.rawBytes}B->${o.summaryBytes}B (${badge})${o.command ? ` | ${o.command}` : ""}`;
+                        })
+                            .join("\n");
+                    emit(list, text);
+                }
+                else {
+                    throw new Error(`Unknown obs subcommand: ${sub ?? ""} (expected 'record', 'get', or 'list')`);
+                }
+                break;
+            }
+            case "context": {
+                const sub = positionals[1];
+                const sessionId = getStr(flags, "session");
+                if (!sessionId)
+                    throw new Error("Usage: codemesh context <init|add|done|focus|evict|checkpoint|build> --session ID ...");
+                const ctx = engine.context(sessionId);
+                if (sub === "init") {
+                    const taskPrompt = getStr(flags, "task") ?? positionals.slice(2).join(" ").trim();
+                    if (!taskPrompt)
+                        throw new Error("Usage: codemesh context init --session ID --task \"...\"");
+                    const state = ctx.init({
+                        taskPrompt,
+                        systemRules: getStr(flags, "rules"),
+                        l1Budget: getInt(flags, "l1-budget"),
+                        l2Budget: getInt(flags, "l2-budget"),
+                        l3Budget: getInt(flags, "l3-budget"),
+                        force: flags.has("force"),
+                    });
+                    emit(state, `initialized context session:${state.sessionId} [tx:${state.checkpointTx}] budgets L1:${state.l1Budget}B L2:${state.l2Budget}B L3:${state.l3Budget}B`);
+                }
+                else if (sub === "add") {
+                    const kind = getStr(flags, "kind");
+                    const content = positionals.slice(2).join(" ").trim();
+                    if (!kind || !["decision", "constraint", "subtask", "rejected"].includes(kind) || !content) {
+                        throw new Error("Usage: codemesh context add --session ID --kind decision|constraint|subtask|rejected <content...>");
+                    }
+                    const entry = ctx.addEntry(kind, content);
+                    emit(entry, `[#${entry.entryId} ${entry.kind} turn:${entry.createdTurn} tx:${entry.createdTx}] ${entry.content}`);
+                }
+                else if (sub === "done") {
+                    const rawId = positionals[2];
+                    const entryId = Number(rawId);
+                    if (!rawId || !Number.isInteger(entryId)) {
+                        throw new Error("Usage: codemesh context done --session ID <entryId> [--status done|superseded|active]");
+                    }
+                    const status = (getStr(flags, "status") ?? "done");
+                    if (!["active", "done", "superseded"].includes(status)) {
+                        throw new Error(`Invalid status "${status}" (expected active, done, or superseded)`);
+                    }
+                    const entry = ctx.completeEntry(entryId, status);
+                    emit(entry, `[#${entry.entryId} ${entry.kind}:${entry.status} turn:${entry.updatedTurn}] ${entry.content}`);
+                }
+                else if (sub === "focus") {
+                    const target = positionals[2];
+                    if (!target)
+                        throw new Error("Usage: codemesh context focus --session ID <target> [--pin]");
+                    const item = ctx.focus(target, { pinned: flags.has("pin") ? true : undefined });
+                    emit(item, `focused ${item.target} (${item.path}:L${item.lineStart}-${item.lineEnd} hash:${item.contentHash.slice(0, 8)}${item.pinned ? " PINNED" : ""}) turn:${item.lastUsedTurn}`);
+                }
+                else if (sub === "evict") {
+                    const target = positionals[2];
+                    if (!target)
+                        throw new Error("Usage: codemesh context evict --session ID <target>");
+                    const evicted = ctx.evict(target);
+                    emit({ evicted, target, sessionId }, evicted ? `evicted ${target} from active working set` : `target not found: ${target}`);
+                }
+                else if (sub === "checkpoint") {
+                    const res = ctx.checkpoint({
+                        force: flags.has("force"),
+                        interval: getInt(flags, "interval"),
+                    });
+                    emit(res, res.checkpointed
+                        ? `checkpointed session:${sessionId} at turn:${res.checkpointTurn} tx:${res.checkpointTx} (${res.bytes}B)`
+                        : `checkpoint skipped (last turn:${res.checkpointTurn} tx:${res.checkpointTx}, ${res.bytes}B)`);
+                }
+                else if (sub === "build") {
+                    const built = ctx.build({
+                        advanceTurn: flags.has("advance-turn"),
+                        forceCheckpoint: flags.has("force-checkpoint"),
+                        checkpointInterval: getInt(flags, "checkpoint-interval"),
+                    });
+                    emit(built, built.fullText);
+                }
+                else {
+                    throw new Error(`Unknown context subcommand: ${sub ?? ""} (expected init, add, done, focus, evict, checkpoint, or build)`);
                 }
                 break;
             }

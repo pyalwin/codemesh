@@ -1,6 +1,6 @@
 {
   "name": "@pyalwin/codemesh",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "mcpName": "io.github.pyalwin/codemesh",
   "description": "Versioned, content-addressed code navigation index for AI coding agents",
   "type": "module",

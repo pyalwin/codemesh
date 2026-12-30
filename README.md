@@ -80,6 +80,14 @@ codemesh tx diff --since-tx 1
 
 # 8. Pin hash-bound invariants that survive line shifts and auto-mark STALE on body edits
 codemesh memory pin src/engine/mvcc.ts:CodeMeshStore.computeDiff "Requires sinceTx <= toTx"
+
+# 9. Archive bulky command/test logs externally (deterministic summaries, zero LLM calls) & manage 3-layer working context
+pytest -q | codemesh obs record --session s1 --cmd "pytest -q" --exit 1
+codemesh obs get obs-0001 --session s1 --grep "AssertionError"
+codemesh context init --session s1 --task "Fix retry teardown behavior"
+codemesh context add --session s1 --kind decision "Keep checkpoint boundaries deterministic"
+codemesh context focus --session s1 src/_pytest/runner.py:runtestprotocol --pin
+codemesh context build --session s1
 ```
 
 ### 4. Optional MCP Server Configuration
@@ -150,6 +158,8 @@ For clients without shell access or long multi-turn sessions (Claude Code, Curso
 |---|---|---|---|
 | **Investigate** | `codemesh investigate <target...>` | `codemesh_investigate` | Source-backed, session-deduplicated dossier (1–6 targets): numbered source (or large-class skeleton / `--no-source`), callsites & conditions, callers, relevant tests, unresolved calls; `--intent modify\|understand\|debug`. |
 | **Read / Session** | `codemesh read <target...>` / `session record-read` | *(CLI)* | Session-deduplicated numbered file/range/symbol reader and external read recorder sharing the MVCC `read_ledger` for shell-based agents. |
+| **Observations** | `codemesh obs record \| get \| list` | *(CLI)* | Deterministic multi-framework log/test/build/diff compressor (zero LLM calls) backed by a SQLite archive (`obs-XXXX`) for paged/grep retrieval. |
+| **Context** | `codemesh context init \| add \| done \| focus \| evict \| checkpoint \| build` | *(CLI)* | Three-layer prefix-cache-safe working context (L1 frozen, L2 checkpointed, L3 active source + deltas + observations) with LRU eviction and MVCC staleness checks. |
 | **Atlas** | `codemesh atlas [path]` | `codemesh_atlas` | Canonical module tree, hub files, top symbol spans, inter-module imports, git co-changes, pinned notes. |
 | **Locate** | `codemesh locate -q <q1> -q <q2>` | `codemesh_locate` | Multi-query batched exact + FTS5 + trigram + snapshot-verified body search with fair per-query budgets and honest cap flags. |
 | **Outline** | `codemesh outline <target...>` | `codemesh_outline` | Lossless CAS AST skeleton for 1–8 files or `path:Symbol` targets; `--since-tx` short-circuits unchanged files. |
@@ -223,19 +233,22 @@ src/
 │   ├── mvcc.ts            # CodeMeshStore: snapshot reads, atomic commits, computeDiff, GC
 │   ├── sync.ts            # mtime+size fast-path, language-scoped CAS dedup, unresolved-import invalidation
 │   └── index.ts           # Embeddable CodeMeshEngine facade
+├── context/
+│   ├── compressor.ts      # Deterministic multi-framework observation compressor (zero LLM calls)
+│   └── manager.ts         # Three-layer prefix-cache-safe ContextManager (L1/L2/L3 + LRU + MVCC staleness)
 ├── harness/
 │   └── read-hook.ts       # Zero-turn MVCC Read-Ledger hook (Claude Code & Antigravity)
 ├── indexer/               # Tree-sitter parsers, import resolver, call binder, outline builder, git-intel, PageRank
 ├── query/                 # 8 snapshot-isolated query modules (atlas, locate, outline, graph, investigate, read, tx, memory)
 ├── format/compact-text.ts # Compact LLM-native plain-text renderer with hard byte budgets
 ├── server.ts              # Thin 7-tool MCP stdio adapter
-└── cli.ts                 # Standalone CLI + `codemesh hook` + `codemesh read` / `session`
+└── cli.ts                 # Standalone CLI + `codemesh hook` + `read` / `session` / `obs` / `context`
 ```
 
 ### Verification & Reproducing Benchmarks
 
 ```bash
-npm run verify                               # TypeScript build + 45 Vitest tests
+npm run verify                               # TypeScript build + 50 Vitest tests
 python3 eval/mvcc_bench.py                   # Deterministic CAS/MVCC micro-benchmark on src/
 python3 eval/dev_workflow_eval.py --help     # Warmup + ABBA 4-turn developer lifecycle benchmark
 python3 eval/deep_research_eval.py --help    # 2x2 Low vs High deep-research quality & citation audit

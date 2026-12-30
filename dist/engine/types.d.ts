@@ -197,3 +197,100 @@ export interface GcResult {
     prunedCasFiles: number;
     prunedCacheEntries: number;
 }
+export declare const OBS_ID_PLACEHOLDER = "{{OBS_ID}}";
+export type ObservationKind = "test_run" | "build" | "command" | "diff" | "note" | "generic";
+export interface FailureGroup {
+    location: string;
+    count: number;
+    category: string;
+    sample: string;
+    line?: number;
+}
+export interface CompressedObservationSummary {
+    kind: ObservationKind;
+    command?: string;
+    framework?: string;
+    status: "passed" | "failed" | "error" | "ok" | "unknown";
+    passed?: number;
+    failed?: number;
+    skipped?: number;
+    errors?: number;
+    exitCode?: number;
+    failureGroups: FailureGroup[];
+    archiveRef: string;
+    truncated?: boolean;
+}
+export interface ObservationRecord {
+    obsId: string;
+    sessionId: string;
+    seq: number;
+    txId: number;
+    kind: ObservationKind;
+    command: string | null;
+    rawText: string;
+    rawBytes: number;
+    summaryText: string;
+    summaryJson: CompressedObservationSummary;
+    summaryBytes: number;
+    createdAt: string;
+}
+export type ObservationMeta = Omit<ObservationRecord, "rawText">;
+export interface ObservationSlice {
+    obsId: string;
+    sessionId: string;
+    kind: ObservationKind;
+    command: string | null;
+    txId: number;
+    rawBytes: number;
+    summaryBytes: number;
+    totalLines: number;
+    lineStart: number;
+    lineEnd: number;
+    text: string;
+    hasMore: boolean;
+}
+export type ContextEntryKind = "decision" | "constraint" | "subtask" | "rejected";
+export type ContextEntryStatus = "active" | "done" | "superseded";
+export interface ContextEntryRecord {
+    entryId: number;
+    sessionId: string;
+    kind: ContextEntryKind;
+    content: string;
+    status: ContextEntryStatus;
+    createdTurn: number;
+    updatedTurn: number;
+    createdTx: number;
+    createdAt: string;
+}
+export type WorkingSetState = "active" | "evicted";
+export interface WorkingSetItem {
+    sessionId: string;
+    target: string;
+    path: string;
+    symbolId: string | null;
+    lineStart: number;
+    lineEnd: number;
+    contentHash: string;
+    pinned: boolean;
+    state: WorkingSetState;
+    addedTurn: number;
+    lastUsedTurn: number;
+    evictedTurn: number | null;
+    evictedTx: number | null;
+    addedTx: number;
+    updatedAt: string;
+}
+export interface ContextStateRecord {
+    sessionId: string;
+    taskPrompt: string;
+    systemRules: string;
+    atlasSnapshot: string;
+    checkpointText: string;
+    checkpointTurn: number;
+    checkpointTx: number;
+    turnCount: number;
+    l1Budget: number;
+    l2Budget: number;
+    l3Budget: number;
+    updatedAt: string;
+}

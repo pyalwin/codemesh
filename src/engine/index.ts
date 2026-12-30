@@ -9,7 +9,16 @@ import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CodeMeshStore } from "./mvcc.js";
 import { SyncEngine, type SyncOptions, type SyncResult } from "./sync.js";
-import type { GcResult, ReadLedgerEntry, SessionRecord, TxDiff } from "./types.js";
+import type {
+  GcResult,
+  ObservationMeta,
+  ObservationRecord,
+  ObservationSlice,
+  ReadLedgerEntry,
+  SessionRecord,
+  TxDiff,
+} from "./types.js";
+import { ContextManager, type RecordObservationInput } from "../context/index.js";
 import { queryAtlas, type AtlasInput, type AtlasOutput } from "../query/atlas.js";
 import { queryLocate, type LocateInput, type LocateOutput } from "../query/locate.js";
 import { queryOutline, type OutlineInput, type OutlineOutput } from "../query/outline.js";
@@ -137,9 +146,32 @@ export class CodeMeshEngine {
   clearReadLedger(sessionId: string, path?: string): void {
     this.store.clearReadLedger(sessionId, path);
   }
+
+  // ─── Context Manager & External Observation Archive (v2.5) ────────
+
+  context(sessionId: string): ContextManager {
+    return new ContextManager(this.store, this.syncEngine, this.projectRoot, sessionId);
+  }
+
+  recordObservation(sessionId: string, input: RecordObservationInput): ObservationRecord {
+    return this.context(sessionId).recordObservation(input);
+  }
+
+  getObservation(
+    sessionId: string,
+    obsId: string,
+    opts?: { lineStart?: number; maxLines?: number; grep?: string },
+  ): ObservationSlice | null {
+    return this.context(sessionId).getObservation(obsId, opts);
+  }
+
+  listObservations(sessionId: string, limit = 50): ObservationMeta[] {
+    return this.context(sessionId).listObservations(limit);
+  }
 }
 
 export * from "./types.js";
+export * from "../context/index.js";
 export type { SyncOptions, SyncResult } from "./sync.js";
 export type { AtlasInput, AtlasOutput } from "../query/atlas.js";
 export type { LocateInput, LocateOutput } from "../query/locate.js";

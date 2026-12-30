@@ -8,6 +8,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CodeMeshStore } from "./mvcc.js";
 import { SyncEngine } from "./sync.js";
+import { ContextManager } from "../context/index.js";
 import { queryAtlas } from "../query/atlas.js";
 import { queryLocate } from "../query/locate.js";
 import { queryOutline } from "../query/outline.js";
@@ -91,6 +92,20 @@ export class CodeMeshEngine {
     clearReadLedger(sessionId, path) {
         this.store.clearReadLedger(sessionId, path);
     }
+    // ─── Context Manager & External Observation Archive (v2.5) ────────
+    context(sessionId) {
+        return new ContextManager(this.store, this.syncEngine, this.projectRoot, sessionId);
+    }
+    recordObservation(sessionId, input) {
+        return this.context(sessionId).recordObservation(input);
+    }
+    getObservation(sessionId, obsId, opts) {
+        return this.context(sessionId).getObservation(obsId, opts);
+    }
+    listObservations(sessionId, limit = 50) {
+        return this.context(sessionId).listObservations(limit);
+    }
 }
 export * from "./types.js";
+export * from "../context/index.js";
 //# sourceMappingURL=index.js.map

@@ -4,7 +4,7 @@
  * All hot-path queries operate on strictly typed columns with partial live
  * indexes (`WHERE xmax IS NULL`), avoiding untyped JSON extraction.
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 export function applySchema(db) {
     db.pragma("journal_mode = WAL");
     db.pragma("synchronous = NORMAL");
@@ -181,6 +181,72 @@ export function applySchema(db) {
       delivered_at  TEXT NOT NULL,
       PRIMARY KEY (session_id, target_id, intent)
     );
+
+    -- ═══ EXTERNAL OBSERVATION ARCHIVE & CONTEXT MANAGER (v2.5) ═══
+    CREATE TABLE IF NOT EXISTS observations (
+      session_id    TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      obs_id        TEXT NOT NULL,
+      seq           INTEGER NOT NULL,
+      tx_id         INTEGER NOT NULL,
+      kind          TEXT NOT NULL,
+      command       TEXT,
+      raw_text      TEXT NOT NULL,
+      raw_bytes     INTEGER NOT NULL,
+      summary_text  TEXT NOT NULL,
+      summary_json  TEXT NOT NULL,
+      summary_bytes INTEGER NOT NULL,
+      created_at    TEXT NOT NULL,
+      PRIMARY KEY (session_id, obs_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_obs_session ON observations(session_id, seq);
+
+    CREATE TABLE IF NOT EXISTS context_state (
+      session_id      TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+      task_prompt     TEXT NOT NULL,
+      system_rules    TEXT NOT NULL DEFAULT '',
+      atlas_snapshot  TEXT NOT NULL DEFAULT '',
+      checkpoint_text TEXT NOT NULL DEFAULT '',
+      checkpoint_turn INTEGER NOT NULL DEFAULT 0,
+      checkpoint_tx   INTEGER NOT NULL DEFAULT 0,
+      turn_count      INTEGER NOT NULL DEFAULT 0,
+      l1_budget       INTEGER NOT NULL DEFAULT 4096,
+      l2_budget       INTEGER NOT NULL DEFAULT 4096,
+      l3_budget       INTEGER NOT NULL DEFAULT 24576,
+      updated_at      TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS context_entries (
+      entry_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id   TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      kind         TEXT NOT NULL,
+      content      TEXT NOT NULL,
+      status       TEXT NOT NULL DEFAULT 'active',
+      created_turn INTEGER NOT NULL,
+      updated_turn INTEGER NOT NULL,
+      created_tx   INTEGER NOT NULL,
+      created_at   TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ctx_entries_session ON context_entries(session_id, kind, status);
+
+    CREATE TABLE IF NOT EXISTS working_set (
+      session_id     TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      target         TEXT NOT NULL,
+      path           TEXT NOT NULL,
+      symbol_id      TEXT,
+      line_start     INTEGER NOT NULL,
+      line_end       INTEGER NOT NULL,
+      content_hash   TEXT NOT NULL,
+      pinned         INTEGER NOT NULL DEFAULT 0,
+      state          TEXT NOT NULL DEFAULT 'active',
+      added_turn     INTEGER NOT NULL,
+      last_used_turn INTEGER NOT NULL,
+      evicted_turn   INTEGER,
+      evicted_tx     INTEGER,
+      added_tx       INTEGER NOT NULL,
+      updated_at     TEXT NOT NULL,
+      PRIMARY KEY (session_id, target)
+    );
+    CREATE INDEX IF NOT EXISTS idx_working_set_session ON working_set(session_id, state, last_used_turn);
 
     -- ═══ MATERIALIZED VIEW CACHE (ATLAS BY TX) ═══
     CREATE TABLE IF NOT EXISTS view_cache (

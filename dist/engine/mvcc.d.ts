@@ -9,7 +9,7 @@
  * notes, session watermarks, and xmin-horizon-safe garbage collection.
  */
 import Database from "better-sqlite3";
-import type { CasFileFacts, EdgeType, GcResult, MemoryNote, NoteStatus, ReadLedgerEntry, ResolvedNote, SessionRecord, SymbolKind, TxDiff, TxEdge, TxFile, TxKind, TxRecord, TxSymbol } from "./types.js";
+import type { CasFileFacts, CompressedObservationSummary, ContextEntryKind, ContextEntryRecord, ContextEntryStatus, ContextStateRecord, EdgeType, GcResult, MemoryNote, NoteStatus, ObservationKind, ObservationMeta, ObservationRecord, ObservationSlice, ReadLedgerEntry, ResolvedNote, SessionRecord, SymbolKind, TxDiff, TxEdge, TxFile, TxKind, TxRecord, TxSymbol, WorkingSetItem, WorkingSetState } from "./types.js";
 export declare class CodeMeshStore {
     readonly db: Database.Database;
     readonly dbPath: string;
@@ -132,6 +132,41 @@ export declare class CodeMeshStore {
         deliveredAt: string;
     } | null;
     recordInvestigateMeta(sessionId: string, targetId: string, intent: string, metadataHash: string, txId: number): void;
+    private ensureSession;
+    insertObservation(input: {
+        sessionId: string;
+        txId: number;
+        kind: ObservationKind;
+        command?: string | null;
+        rawText: string;
+        summaryText: string;
+        summaryJson: CompressedObservationSummary;
+    }): ObservationRecord;
+    getObservation(sessionId: string, obsId: string): ObservationRecord | null;
+    getObservationSlice(sessionId: string, obsId: string, lineStart?: number, maxLines?: number, grep?: string): ObservationSlice | null;
+    listObservations(sessionId: string, limit?: number): ObservationMeta[];
+    getContextState(sessionId: string): ContextStateRecord | null;
+    upsertContextState(input: Omit<ContextStateRecord, "updatedAt">): ContextStateRecord;
+    updateContextCheckpoint(sessionId: string, checkpointText: string, checkpointTurn: number, checkpointTx: number): void;
+    incrementContextTurn(sessionId: string): number;
+    insertContextEntry(input: {
+        sessionId: string;
+        kind: ContextEntryKind;
+        content: string;
+        status?: ContextEntryStatus;
+        createdTurn: number;
+        createdTx: number;
+    }): ContextEntryRecord;
+    updateContextEntryStatus(sessionId: string, entryId: number, status: ContextEntryStatus, updatedTurn: number): ContextEntryRecord | null;
+    listContextEntries(sessionId: string, opts?: {
+        kind?: ContextEntryKind;
+        status?: ContextEntryStatus;
+    }): ContextEntryRecord[];
+    upsertWorkingSetItem(input: Omit<WorkingSetItem, "updatedAt">): WorkingSetItem;
+    getWorkingSetItem(sessionId: string, target: string): WorkingSetItem | null;
+    listWorkingSet(sessionId: string, state?: WorkingSetState): WorkingSetItem[];
+    markWorkingSetEvicted(sessionId: string, target: string, evictedTurn: number, evictedTx: number): boolean;
+    removeWorkingSetItem(sessionId: string, target: string): boolean;
     getCachedView<T>(cacheKey: string, txId: number): T | null;
     putCachedView(cacheKey: string, txId: number, payload: unknown): void;
     /**
