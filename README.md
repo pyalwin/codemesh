@@ -248,7 +248,7 @@ src/
 ### Verification & Reproducing Benchmarks
 
 ```bash
-npm run verify                               # TypeScript build + 50 Vitest tests
+npm run verify                               # TypeScript build + 54 Vitest tests
 python3 eval/mvcc_bench.py                   # Deterministic CAS/MVCC micro-benchmark on src/
 python3 eval/dev_workflow_eval.py --help     # Warmup + ABBA 4-turn developer lifecycle benchmark
 python3 eval/deep_research_eval.py --help    # 2x2 Low vs High deep-research quality & citation audit
