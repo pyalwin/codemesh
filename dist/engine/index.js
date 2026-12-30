@@ -13,6 +13,7 @@ import { queryLocate } from "../query/locate.js";
 import { queryOutline } from "../query/outline.js";
 import { queryGraph } from "../query/graph.js";
 import { queryInvestigate } from "../query/investigate.js";
+import { queryRead, recordExternalRead, } from "../query/read.js";
 import { queryTxDiff, queryTxStatus } from "../query/tx.js";
 import { listMemoryNotes, pinMemoryNote, } from "../query/memory.js";
 export class CodeMeshEngine {
@@ -54,6 +55,12 @@ export class CodeMeshEngine {
     }
     investigate(input) {
         return queryInvestigate(this.store, this.syncEngine, this.projectRoot, input);
+    }
+    read(input) {
+        return queryRead(this.store, this.syncEngine, this.projectRoot, input);
+    }
+    recordExternalRead(input) {
+        return recordExternalRead(this.store, this.syncEngine, input);
     }
     txStatus(sessionId) {
         return queryTxStatus(this.store, this.syncEngine, sessionId);

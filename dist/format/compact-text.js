@@ -291,8 +291,7 @@ function formatLineRanges(ranges) {
         return "";
     return ranges.map(([s, e]) => (s === e ? `L${s}` : `L${s}-${e}`)).join(", ");
 }
-export function formatInvestigate(out, budget) {
-    const maxBudget = Math.max(512, Math.min(65536, budget ?? out.budget ?? 4096));
+function formatSingleInvestigate(out, maxBudget) {
     if (out.status === "not_found") {
         return `[tx:${out.txId}] investigate "${out.target}" [NOT FOUND — use codemesh_locate to find exact symbol/path]`;
     }
@@ -322,8 +321,17 @@ export function formatInvestigate(out, budget) {
     // survives intact without post-hoc clipping!
     if (out.source) {
         const src = out.source;
-        if (src.status === "unchanged_in_session") {
+        if (src.status === "omitted") {
+            // `--no-source`: intentionally omit source section to avoid duplicating shell reads
+        }
+        else if (src.status === "unchanged_in_session") {
             lines.push("", `# Source (${src.path}:L${src.lineStart}-${src.lineEnd}, hash:${src.fileHash})`, `  [UNCHANGED in session since tx:${src.previousTxId ?? "?"} — ${src.totalLines}L body intact; re-read skipped]`);
+        }
+        else if (src.status === "class_skeleton") {
+            lines.push("", `# Source Skeleton (${src.path}:L${src.lineStart}-${src.lineEnd}, ${src.totalLines}L, hash:${src.fileHash})`, `  [${src.note ?? "large class skeleton; pass --expand-class or target Class.method for full body"}]`);
+            const skelCap = Math.max(256, Math.floor(maxBudget * 0.55));
+            const clippedSkel = clipLinesToBudget(src.skeletonLines ?? [], skelCap);
+            lines.push(...clippedSkel);
         }
         else if (src.status === "unavailable") {
             lines.push("", `# Source (${src.path}:L${src.lineStart}-${src.lineEnd}) [UNAVAILABLE: ${src.note ?? "unreadable"}]`);
@@ -345,6 +353,11 @@ export function formatInvestigate(out, budget) {
                 lines.push(`  ... [${src.truncatedLines} unread line${src.truncatedLines === 1 ? "" : "s"} remaining${remTag}; re-run with same --session or higher --budget]`);
             }
         }
+    }
+    // Incremental metadata deduplication: skip repeating unchanged deps/callers/tests/unresolved in same session!
+    if (out.metadataStatus === "unchanged_in_session") {
+        lines.push("", `# Metadata [UNCHANGED in session since tx:${out.metadataPreviousTxId ?? "?"}]`);
+        return enforceBudget(lines, maxBudget);
     }
     // Build intent-prioritized metadata sections and fit them cleanly inside the remaining budget
     const metaSections = [];
@@ -391,12 +404,10 @@ export function formatInvestigate(out, budget) {
     }
     // Order metadata sections by intent priority
     if (out.intent === "debug") {
-        // Debug: Exception/Cleanup Paths -> Relevant Tests -> Dependencies -> Unresolved -> Callers
         const order = (t) => t.includes("Exception") ? 0 : t.includes("Tests") ? 1 : t.includes("Dependencies") ? 2 : t.includes("Unresolved") ? 3 : 4;
         metaSections.sort((a, b) => order(a.title) - order(b.title));
     }
     else if (out.intent === "understand") {
-        // Understand: Dependencies -> Callers -> Unresolved -> Relevant Tests
         const order = (t) => t.includes("Dependencies") ? 0 : t.includes("Callers") ? 1 : t.includes("Unresolved") ? 2 : 3;
         metaSections.sort((a, b) => order(a.title) - order(b.title));
     }
@@ -417,6 +428,67 @@ export function formatInvestigate(out, budget) {
         remainingForMeta = Math.max(0, remainingForMeta - bytes);
     }
     return enforceBudget(lines, maxBudget);
+}
+export function formatInvestigate(out, budget) {
+    const maxBudget = Math.max(512, Math.min(65536, budget ?? out.budget ?? 4096));
+    if (out.batch && out.batch.length > 1) {
+        const lines = [
+            `[tx:${out.txId}] investigate batch (${out.batch.length} targets, intent:${out.intent}, budget:${maxBudget}B)`,
+        ];
+        for (const sub of out.batch) {
+            lines.push("", formatSingleInvestigate(sub, sub.budget));
+        }
+        return enforceBudget(lines, maxBudget);
+    }
+    return formatSingleInvestigate(out, maxBudget);
+}
+// ─── 4c. Cross-Tool Session Read & Record-Read ──────────────────────
+export function formatRead(out, maxBytes = 16384) {
+    const sessTag = out.sessionId ? ` session:${out.sessionId}` : "";
+    const lines = [
+        `[tx:${out.txId}] read (${out.entries.length} target${out.entries.length === 1 ? "" : "s"}${sessTag})`,
+    ];
+    for (const e of out.entries) {
+        lines.push("");
+        if (e.status === "not_found") {
+            lines.push(`# ${e.target} [NOT FOUND${e.note ? `: ${e.note}` : ""}]`);
+            continue;
+        }
+        if (e.status === "unavailable") {
+            lines.push(`# ${e.target} [UNAVAILABLE: ${e.note ?? "unreadable"}]`);
+            continue;
+        }
+        const symTag = e.symbolName ? ` ${e.symbolName}` : "";
+        if (e.status === "unchanged_in_session") {
+            lines.push(`# ${e.path}:L${e.lineStart}-${e.lineEnd}${symTag} (hash:${e.fileHash})`, `  [UNCHANGED in session since tx:${e.previousTxId ?? "?"} — ${e.totalLines}L intact; re-read skipped]`);
+            continue;
+        }
+        const modTag = e.status === "modified_since_session" ? ` MODIFIED since tx:${e.previousTxId ?? "?"}` : "";
+        lines.push(`# ${e.path}:L${e.lineStart}-${e.lineEnd}${symTag} (hash:${e.fileHash}${modTag})`);
+        if (e.status === "partial_in_session" && e.alreadyDeliveredRanges?.length) {
+            lines.push(`  [${formatLineRanges(e.alreadyDeliveredRanges)} already delivered in session; showing unread ${formatLineRanges(e.deliveredRanges)}]`);
+        }
+        for (const l of e.lines ?? []) {
+            lines.push(`L${l.line}: ${l.text}`);
+        }
+        if (e.truncatedLines && e.truncatedLines > 0) {
+            lines.push(`  ... [${e.truncatedLines} unread line${e.truncatedLines === 1 ? "" : "s"} remaining (${formatLineRanges(e.remainingRanges)}); re-run with same --session or higher --max-bytes]`);
+        }
+    }
+    return enforceBudget(lines, maxBytes);
+}
+export function formatRecordRead(out) {
+    const ok = out.recorded.filter((r) => r.status === "recorded");
+    const lines = [`[tx:${out.txId}] session:${out.sessionId} recorded ${ok.length}/${out.recorded.length} read range(s)`];
+    for (const r of out.recorded) {
+        if (r.status === "recorded") {
+            lines.push(`  + ${r.path}:L${r.lineStart}-${r.lineEnd}`);
+        }
+        else {
+            lines.push(`  ! ${r.target} [NOT FOUND]`);
+        }
+    }
+    return lines.join("\n");
 }
 // ─── 5. MVCC Tx Status & Diff ───────────────────────────────────────
 export function formatTxStatus(out, maxBytes) {

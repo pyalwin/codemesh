@@ -13,6 +13,7 @@
  *   regression tests, and explicitly unresolved dynamic/callback calls.
  */
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CodeMeshStore } from "../engine/mvcc.js";
@@ -25,14 +26,20 @@ import { queryGraph, resolveGraphTarget, type GraphHop } from "./graph.js";
 export type InvestigateIntent = "modify" | "understand" | "debug";
 
 export interface InvestigateInput {
-  /** Target symbol (`path:Symbol`, `Symbol`, `symbol:...`) or file path. */
-  target: string;
+  /** Single target symbol (`path:Symbol`, `Symbol`, `symbol:...`) or file path. */
+  target?: string;
+  /** Optional batch of 1-6 targets sharing the same budget and session ledger. */
+  targets?: string[];
   intent?: InvestigateIntent;
   /** Maximum UTF-8 byte budget for formatted output (default: 4096). */
   budget?: number;
   maxBytes?: number;
   /** Dependency traversal depth (1-2; defaults to 2 for `understand`, 1 otherwise). */
   depth?: number;
+  /** Include source body (default: true). Set false (`--no-source`) when file was already read via shell. */
+  includeSource?: boolean;
+  /** Expand full source of large classes (>60L) instead of emitting a compact member skeleton (default: false). */
+  expandClass?: boolean;
   asOfTx?: number;
   sessionId?: string;
 }
@@ -61,7 +68,14 @@ export interface DebugPathEntry {
 }
 
 export interface InvestigateSource {
-  status: "fresh" | "partial_in_session" | "unchanged_in_session" | "modified_since_session" | "unavailable";
+  status:
+    | "fresh"
+    | "partial_in_session"
+    | "unchanged_in_session"
+    | "modified_since_session"
+    | "class_skeleton"
+    | "omitted"
+    | "unavailable";
   path: string;
   lineStart: number;
   lineEnd: number;
@@ -75,6 +89,8 @@ export interface InvestigateSource {
   /** Unread line ranges still remaining due to budget (retrievable on follow-up call). */
   remainingRanges?: Array<[number, number]>;
   lines?: Array<{ line: number; text: string }>;
+  /** Compact member skeleton lines when a large class (>60L) is summarized by default. */
+  skeletonLines?: string[];
   truncatedLines?: number;
   note?: string;
 }
@@ -87,6 +103,9 @@ export interface InvestigateOutput {
   /** Effective UTF-8 byte budget used to fit source and metadata sections. */
   budget: number;
   overloadsSkipped?: number;
+  /** Incremental metadata deduplication state for repeat calls in the same session. */
+  metadataStatus?: "fresh" | "unchanged_in_session" | "modified_since_session";
+  metadataPreviousTxId?: number;
   root?: {
     id: string;
     path: string;
@@ -112,6 +131,8 @@ export interface InvestigateOutput {
   incoming: GraphHop[];
   relevantTests: RelevantTestInfo[];
   unresolvedCalls: UnresolvedCallInfo[];
+  /** Present when multiple targets were investigated in one batched call. */
+  batch?: InvestigateOutput[];
 }
 
 export interface IntentBudgetProfile {
@@ -201,7 +222,7 @@ export function subtractIntervals(
 }
 
 /** Merge overlapping/adjacent inclusive line intervals without mutating input tuples. */
-function mergeIntervals(intervals: Array<[number, number]>): Array<[number, number]> {
+export function mergeIntervals(intervals: Array<[number, number]>): Array<[number, number]> {
   if (intervals.length === 0) return [];
   const sorted = intervals
     .map(([s, e]): [number, number] => [s, e])
@@ -283,11 +304,32 @@ function tokenizeIdent(raw: string): string[] {
  * matching `formatInvestigate` so `queryInvestigate` delivers ONLY source lines that 100%
  * survive final formatting without subsequent clipping.
  */
+function computeMetadataHash(payload: {
+  outgoing: GraphHop[];
+  incoming: GraphHop[];
+  relevantTests: RelevantTestInfo[];
+  unresolvedCalls: UnresolvedCallInfo[];
+  debugPaths?: DebugPathEntry[];
+}): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        o: payload.outgoing.map((h) => [h.depth, h.fromId, h.nodeId, h.edgeType, h.confidence, h.callsites ?? h.callLine]),
+        i: payload.incoming.map((h) => [h.depth, h.fromId, h.nodeId, h.edgeType, h.confidence, h.callsites ?? h.callLine]),
+        t: payload.relevantTests.map((t) => [t.path, t.name ?? "", t.reason, t.callLine ?? 0]),
+        u: payload.unresolvedCalls.map((u) => [u.line, u.expression, u.reason, u.condition ?? ""]),
+        d: (payload.debugPaths ?? []).map((d) => [d.line, d.kind, d.text]),
+      }),
+    )
+    .digest("hex");
+}
+
 function estimateMetadataBytes(
   out: {
     txId: number;
     intent: InvestigateIntent;
     overloadsSkipped?: number;
+    metadataUnchanged?: boolean;
     root: NonNullable<InvestigateOutput["root"]>;
     debugPaths?: DebugPathEntry[];
     outgoing: GraphHop[];
@@ -306,6 +348,10 @@ function estimateMetadataBytes(
   for (const n of out.root.notes) headerLines.push(`  [note:${n.noteId} ${n.status}] ${n.content}`);
 
   const headerBytes = Buffer.byteLength(headerLines.join("\n"), "utf-8");
+  if (out.metadataUnchanged) {
+    return headerBytes + 112;
+  }
+
   const availAfterHeader = Math.max(256, maxBudget - headerBytes - 48);
 
   const estimateSection = (lineCount: number, approxBytesPerLine: number, maxShare: number): number => {
@@ -315,7 +361,7 @@ function estimateMetadataBytes(
     return Math.min(cap, est) + 4;
   };
 
-  // Use exact line estimates slightly conservatively (+16B safety margin) so formatInvestigate never clips source
+  // Use exact line estimates slightly conservatively so formatInvestigate never clips source
   const metaReserved =
     estimateSection(out.debugPaths?.length ?? 0, 72, profile.debugPathsShare) +
     estimateSection(out.outgoing.length, 110, profile.outgoingShare) +
@@ -326,26 +372,30 @@ function estimateMetadataBytes(
   return headerBytes + metaReserved + 64;
 }
 
-export function queryInvestigate(
+const LARGE_CLASS_LINE_THRESHOLD = 60;
+
+function runSingleInvestigate(
   store: CodeMeshStore,
   sync: SyncEngine,
   projectRoot: string,
+  target: string,
+  txId: number,
+  isPinned: boolean,
+  maxBudget: number,
   input: InvestigateInput,
 ): InvestigateOutput {
-  const isPinned = input.asOfTx !== undefined;
-  const txId = isPinned ? input.asOfTx! : sync.ensureSynced();
   const intent: InvestigateIntent = input.intent ?? "modify";
   const profile = getIntentProfile(intent);
-  const maxBudget = Math.max(512, Math.min(65536, input.budget ?? input.maxBytes ?? 4096));
   const depth = Math.max(1, Math.min(2, input.depth ?? profile.defaultDepth));
-  if (input.sessionId) store.touchSession(input.sessionId, txId);
+  const includeSource = input.includeSource ?? true;
+  const expandClass = input.expandClass ?? false;
 
-  const resolved = resolveGraphTarget(store, input.target, txId, true);
+  const resolved = resolveGraphTarget(store, target, txId, true);
   if (resolved.kind === "not_found") {
     return {
       txId,
       status: "not_found",
-      target: input.target,
+      target,
       intent,
       budget: maxBudget,
       outgoing: [],
@@ -358,7 +408,7 @@ export function queryInvestigate(
     return {
       txId,
       status: "ambiguous",
-      target: input.target,
+      target,
       intent,
       budget: maxBudget,
       ambiguousCandidates: resolved.candidates.slice(0, 12).map((s) => ({
@@ -586,15 +636,13 @@ export function queryInvestigate(
     }
   }
 
-  // 4. Budget-exact source delivery + interval-based MVCC session read_ledger deduplication
+  // 4. Read disk lines (for debugPaths & source) + compute incremental metadata dedup hash
   let source: InvestigateSource | undefined;
   let debugPaths: DebugPathEntry[] | undefined;
+  let diskAllLines: string[] | null = null;
+  let diskError: string | null = null;
 
-  if (fileRec) {
-    const targetBodyHash = resolved.kind === "symbol" ? resolved.sym.bodyHash : fileRec.fileHash;
-    let diskAllLines: string[] | null = null;
-    let diskError: string | null = null;
-
+  if (fileRec && (includeSource || intent === "debug")) {
     try {
       const bytes = readFileSync(join(projectRoot, rootPath));
       if (isPinned && computeCasKey(fileRec.language, bytes) !== fileRec.fileHash) {
@@ -610,128 +658,194 @@ export function queryInvestigate(
       const dp = extractDebugPaths(diskAllLines, lineStart, lineEnd);
       if (dp.length > 0) debugPaths = dp;
     }
+  }
 
-    const ledger = input.sessionId ? store.getReadLedger(input.sessionId) : [];
-    const priorForFile = ledger.filter((r) => r.path === rootPath);
-    const freshPriorEntries = priorForFile.filter(
-      (r) => r.bodyHash === targetBodyHash || r.bodyHash === fileRec.fileHash,
-    );
-    const alreadyDelivered = mergeIntervals(
-      freshPriorEntries
-        .map((r): [number, number] => [Math.max(lineStart, r.lineStart), Math.min(lineEnd, r.lineEnd)])
-        .filter(([s, e]) => s <= e),
-    );
-    const missingRanges = subtractIntervals([lineStart, lineEnd], alreadyDelivered);
-    const latestFreshTx =
-      freshPriorEntries.length > 0 ? Math.max(...freshPriorEntries.map((r) => r.txId)) : undefined;
-    const olderModifiedPrior =
-      freshPriorEntries.length === 0
-        ? priorForFile.find((r) => r.lineStart <= lineEnd && r.lineEnd >= lineStart)
-        : undefined;
+  // Incremental metadata deduplication per (sessionId, targetId, intent)
+  let metadataStatus: InvestigateOutput["metadataStatus"] = "fresh";
+  let metadataPreviousTxId: number | undefined;
+  const hasMetadata =
+    outgoing.length > 0 ||
+    incoming.length > 0 ||
+    relevantTests.length > 0 ||
+    unresolvedCalls.length > 0 ||
+    (debugPaths !== undefined && debugPaths.length > 0);
+  if (input.sessionId && !isPinned && hasMetadata) {
+    const metaHash = computeMetadataHash({ outgoing, incoming, relevantTests, unresolvedCalls, debugPaths });
+    const prevMeta = store.getInvestigateMeta(input.sessionId, rootId, intent);
+    if (prevMeta && prevMeta.metadataHash === metaHash) {
+      metadataStatus = "unchanged_in_session";
+      metadataPreviousTxId = prevMeta.txId;
+    } else {
+      metadataStatus = prevMeta ? "modified_since_session" : "fresh";
+      if (prevMeta) metadataPreviousTxId = prevMeta.txId;
+      store.recordInvestigateMeta(input.sessionId, rootId, intent, metaHash, txId);
+    }
+  }
 
-    if (missingRanges.length === 0) {
+  // 5. Budget-exact source delivery (with --no-source, large-class skeleton, & interval-based session dedup)
+  if (fileRec) {
+    const targetBodyHash = resolved.kind === "symbol" ? resolved.sym.bodyHash : fileRec.fileHash;
+    const totalTargetLines = Math.max(0, lineEnd - lineStart + 1);
+    const isLargeClass =
+      resolved.kind === "symbol" &&
+      (resolved.sym.kind === "class" || resolved.sym.kind === "struct" || resolved.sym.kind === "interface") &&
+      totalTargetLines > LARGE_CLASS_LINE_THRESHOLD &&
+      !expandClass;
+
+    if (!includeSource) {
       source = {
-        status: "unchanged_in_session",
+        status: "omitted",
         path: rootPath,
         lineStart,
         lineEnd,
-        totalLines: Math.max(0, lineEnd - lineStart + 1),
+        totalLines: totalTargetLines,
         fileHash: targetBodyHash.slice(0, 8),
-        previousTxId: latestFreshTx,
-        alreadyDeliveredRanges: alreadyDelivered,
-        note: `unchanged since delivered at tx:${latestFreshTx ?? "?"} in session ${input.sessionId}`,
+        note: "source omitted (--no-source)",
       };
-    } else if (diskError || !diskAllLines) {
+    } else if (isLargeClass) {
+      const symName = resolved.sym.name;
+      const syms = store.getSymbols({ asOfTx: txId, path: rootPath });
+      const members = syms.filter((s) => s.name === symName || s.name.startsWith(`${symName}.`));
+      const skeletonLines: string[] = [];
+      for (const s of members) {
+        const depthDelta = s.name === symName ? 0 : Math.max(1, s.name.split(".").length - symName.split(".").length);
+        const indent = "  ".repeat(depthDelta);
+        const docTag = s.doc ? `  # ${s.doc}` : "";
+        skeletonLines.push(`${indent}L${s.lineStart}-${s.lineEnd}  ${s.kind} ${s.signature}${docTag}`);
+      }
       source = {
-        status: "unavailable",
+        status: "class_skeleton",
         path: rootPath,
         lineStart,
         lineEnd,
-        totalLines: Math.max(0, lineEnd - lineStart + 1),
+        totalLines: totalTargetLines,
         fileHash: targetBodyHash.slice(0, 8),
-        note: diskError ?? "file unreadable on disk",
+        skeletonLines,
+        note: `large ${resolved.sym.kind} (${totalTargetLines}L): showing member skeleton; pass --expand-class or target ${symName}.<method> for full body`,
       };
     } else {
-      // Compute exact UTF-8 byte budget available for source lines AFTER header + metadata sections
-      const reservedNonSource = estimateMetadataBytes(
-        {
-          txId,
-          intent,
-          overloadsSkipped: resolved.kind === "symbol" ? resolved.overloadsSkipped : undefined,
-          root: rootObj,
-          debugPaths,
-          outgoing,
-          incoming,
-          relevantTests,
-          unresolvedCalls,
-        },
-        maxBudget,
+      const ledger = input.sessionId ? store.getReadLedger(input.sessionId) : [];
+      const priorForFile = ledger.filter((r) => r.path === rootPath);
+      const freshPriorEntries = priorForFile.filter(
+        (r) => r.bodyHash === targetBodyHash || r.bodyHash === fileRec.fileHash,
       );
-      const sourceByteBudget = Math.max(256, maxBudget - reservedNonSource);
-      const sourceHeaderReserve = 140; // `# Source (...)` header + optional partial/trailer notice
-      const lineByteBudget = Math.max(120, sourceByteBudget - sourceHeaderReserve);
+      const alreadyDelivered = mergeIntervals(
+        freshPriorEntries
+          .map((r): [number, number] => [Math.max(lineStart, r.lineStart), Math.min(lineEnd, r.lineEnd)])
+          .filter(([s, e]) => s <= e),
+      );
+      const missingRanges = subtractIntervals([lineStart, lineEnd], alreadyDelivered);
+      const latestFreshTx =
+        freshPriorEntries.length > 0 ? Math.max(...freshPriorEntries.map((r) => r.txId)) : undefined;
+      const olderModifiedPrior =
+        freshPriorEntries.length === 0
+          ? priorForFile.find((r) => r.lineStart <= lineEnd && r.lineEnd >= lineStart)
+          : undefined;
 
-      const deliveredLines: Array<{ line: number; text: string }> = [];
-      let bytesUsed = 0;
-      let hitBudget = false;
-
-      for (const [ms, me] of missingRanges) {
-        const clampedEnd = Math.min(diskAllLines.length, me);
-        for (let ln = Math.max(1, ms); ln <= clampedEnd; ln++) {
-          const text = diskAllLines[ln - 1];
-          const formattedLineBytes = Buffer.byteLength(`L${ln}: ${text}`, "utf-8") + 1;
-          if (deliveredLines.length > 0 && bytesUsed + formattedLineBytes > lineByteBudget) {
-            hitBudget = true;
-            break;
-          }
-          deliveredLines.push({ line: ln, text });
-          bytesUsed += formattedLineBytes;
-        }
-        if (hitBudget) break;
-      }
-
-      const deliveredRanges = groupContiguousLines(deliveredLines);
-      const allNowDelivered = mergeIntervals([...alreadyDelivered, ...deliveredRanges]);
-      const remainingRanges = subtractIntervals([lineStart, lineEnd], allNowDelivered);
-      const remainingLineCount = remainingRanges.reduce((sum, [s, e]) => sum + (e - s + 1), 0);
-
-      const status: InvestigateSource["status"] =
-        alreadyDelivered.length > 0
-          ? "partial_in_session"
-          : olderModifiedPrior
-            ? "modified_since_session"
-            : "fresh";
-
-      source = {
-        status,
-        path: rootPath,
-        lineStart,
-        lineEnd,
-        totalLines: Math.max(0, lineEnd - lineStart + 1),
-        fileHash: targetBodyHash.slice(0, 8),
-        ...(latestFreshTx !== undefined
-          ? { previousTxId: latestFreshTx }
-          : olderModifiedPrior
-            ? { previousTxId: olderModifiedPrior.txId }
-            : {}),
-        ...(alreadyDelivered.length > 0 ? { alreadyDeliveredRanges: alreadyDelivered } : {}),
-        ...(deliveredRanges.length > 0 ? { deliveredRanges } : {}),
-        ...(remainingRanges.length > 0 ? { remainingRanges } : {}),
-        lines: deliveredLines,
-        ...(remainingLineCount > 0 ? { truncatedLines: remainingLineCount } : {}),
-      };
-
-      // Record ONLY the exact contiguous ranges that ACTUALLY survived the final byte budget!
-      if (input.sessionId && !isPinned && deliveredRanges.length > 0) {
-        for (const [ds, de] of deliveredRanges) {
-          store.recordRead({
-            sessionId: input.sessionId,
-            path: rootPath,
-            lineStart: ds,
-            lineEnd: de,
-            bodyHash: targetBodyHash,
+      if (missingRanges.length === 0) {
+        source = {
+          status: "unchanged_in_session",
+          path: rootPath,
+          lineStart,
+          lineEnd,
+          totalLines: totalTargetLines,
+          fileHash: targetBodyHash.slice(0, 8),
+          previousTxId: latestFreshTx,
+          alreadyDeliveredRanges: alreadyDelivered,
+          note: `unchanged since delivered at tx:${latestFreshTx ?? "?"} in session ${input.sessionId}`,
+        };
+      } else if (diskError || !diskAllLines) {
+        source = {
+          status: "unavailable",
+          path: rootPath,
+          lineStart,
+          lineEnd,
+          totalLines: totalTargetLines,
+          fileHash: targetBodyHash.slice(0, 8),
+          note: diskError ?? "file unreadable on disk",
+        };
+      } else {
+        const reservedNonSource = estimateMetadataBytes(
+          {
             txId,
-          });
+            intent,
+            overloadsSkipped: resolved.kind === "symbol" ? resolved.overloadsSkipped : undefined,
+            metadataUnchanged: metadataStatus === "unchanged_in_session",
+            root: rootObj,
+            debugPaths,
+            outgoing,
+            incoming,
+            relevantTests,
+            unresolvedCalls,
+          },
+          maxBudget,
+        );
+        const sourceByteBudget = Math.max(256, maxBudget - reservedNonSource);
+        const sourceHeaderReserve = 140;
+        const lineByteBudget = Math.max(120, sourceByteBudget - sourceHeaderReserve);
+
+        const deliveredLines: Array<{ line: number; text: string }> = [];
+        let bytesUsed = 0;
+        let hitBudget = false;
+
+        for (const [ms, me] of missingRanges) {
+          const clampedEnd = Math.min(diskAllLines.length, me);
+          for (let ln = Math.max(1, ms); ln <= clampedEnd; ln++) {
+            const text = diskAllLines[ln - 1];
+            const formattedLineBytes = Buffer.byteLength(`L${ln}: ${text}`, "utf-8") + 1;
+            if (deliveredLines.length > 0 && bytesUsed + formattedLineBytes > lineByteBudget) {
+              hitBudget = true;
+              break;
+            }
+            deliveredLines.push({ line: ln, text });
+            bytesUsed += formattedLineBytes;
+          }
+          if (hitBudget) break;
+        }
+
+        const deliveredRanges = groupContiguousLines(deliveredLines);
+        const allNowDelivered = mergeIntervals([...alreadyDelivered, ...deliveredRanges]);
+        const remainingRanges = subtractIntervals([lineStart, lineEnd], allNowDelivered);
+        const remainingLineCount = remainingRanges.reduce((sum, [s, e]) => sum + (e - s + 1), 0);
+
+        const status: InvestigateSource["status"] =
+          alreadyDelivered.length > 0
+            ? "partial_in_session"
+            : olderModifiedPrior
+              ? "modified_since_session"
+              : "fresh";
+
+        source = {
+          status,
+          path: rootPath,
+          lineStart,
+          lineEnd,
+          totalLines: totalTargetLines,
+          fileHash: targetBodyHash.slice(0, 8),
+          ...(latestFreshTx !== undefined
+            ? { previousTxId: latestFreshTx }
+            : olderModifiedPrior
+              ? { previousTxId: olderModifiedPrior.txId }
+              : {}),
+          ...(alreadyDelivered.length > 0 ? { alreadyDeliveredRanges: alreadyDelivered } : {}),
+          ...(deliveredRanges.length > 0 ? { deliveredRanges } : {}),
+          ...(remainingRanges.length > 0 ? { remainingRanges } : {}),
+          lines: deliveredLines,
+          ...(remainingLineCount > 0 ? { truncatedLines: remainingLineCount } : {}),
+        };
+
+        // Record ONLY the exact contiguous ranges that ACTUALLY survived the final byte budget!
+        if (input.sessionId && !isPinned && deliveredRanges.length > 0) {
+          for (const [ds, de] of deliveredRanges) {
+            store.recordRead({
+              sessionId: input.sessionId,
+              path: rootPath,
+              lineStart: ds,
+              lineEnd: de,
+              bodyHash: targetBodyHash,
+              txId,
+            });
+          }
         }
       }
     }
@@ -740,10 +854,12 @@ export function queryInvestigate(
   return {
     txId,
     status: "ok",
-    target: input.target,
+    target,
     intent,
     budget: maxBudget,
     ...(resolved.kind === "symbol" && resolved.overloadsSkipped ? { overloadsSkipped: resolved.overloadsSkipped } : {}),
+    ...(hasMetadata ? { metadataStatus } : {}),
+    ...(metadataPreviousTxId !== undefined ? { metadataPreviousTxId } : {}),
     root: rootObj,
     source,
     ...(debugPaths && debugPaths.length > 0 ? { debugPaths } : {}),
@@ -751,5 +867,67 @@ export function queryInvestigate(
     incoming,
     relevantTests,
     unresolvedCalls,
+  };
+}
+
+export function queryInvestigate(
+  store: CodeMeshStore,
+  sync: SyncEngine,
+  projectRoot: string,
+  input: InvestigateInput,
+): InvestigateOutput {
+  const isPinned = input.asOfTx !== undefined;
+  const txId = isPinned ? input.asOfTx! : sync.ensureSynced();
+  const intent: InvestigateIntent = input.intent ?? "modify";
+  const totalBudget = Math.max(512, Math.min(65536, input.budget ?? input.maxBytes ?? 4096));
+  if (input.sessionId) store.touchSession(input.sessionId, txId);
+
+  const rawTargets: string[] = [];
+  if (input.targets && input.targets.length > 0) {
+    for (const t of input.targets) {
+      const tr = t.trim();
+      if (tr) rawTargets.push(tr);
+    }
+  }
+  if (input.target && input.target.trim()) {
+    const tr = input.target.trim();
+    if (!rawTargets.includes(tr)) rawTargets.unshift(tr);
+  }
+  const uniqueTargets = [...new Set(rawTargets)].slice(0, 6);
+
+  if (uniqueTargets.length === 0) {
+    return {
+      txId,
+      status: "not_found",
+      target: "",
+      intent,
+      budget: totalBudget,
+      outgoing: [],
+      incoming: [],
+      relevantTests: [],
+      unresolvedCalls: [],
+    };
+  }
+
+  if (uniqueTargets.length === 1) {
+    return runSingleInvestigate(store, sync, projectRoot, uniqueTargets[0], txId, isPinned, totalBudget, input);
+  }
+
+  const perTargetBudget = Math.max(512, Math.floor((totalBudget - 96) / uniqueTargets.length));
+  const batch = uniqueTargets.map((t) =>
+    runSingleInvestigate(store, sync, projectRoot, t, txId, isPinned, perTargetBudget, input),
+  );
+
+  return {
+    txId,
+    status: batch.some((b) => b.status === "ok") ? "ok" : batch[0].status,
+    target: uniqueTargets.join(" | "),
+    intent,
+    budget: totalBudget,
+    outgoing: batch.flatMap((b) => b.outgoing),
+    incoming: batch.flatMap((b) => b.incoming),
+    relevantTests: batch.flatMap((b) => b.relevantTests),
+    unresolvedCalls: batch.flatMap((b) => b.unresolvedCalls),
+    batch,
   };
 }

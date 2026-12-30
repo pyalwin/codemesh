@@ -15,6 +15,14 @@ import { queryLocate, type LocateInput, type LocateOutput } from "../query/locat
 import { queryOutline, type OutlineInput, type OutlineOutput } from "../query/outline.js";
 import { queryGraph, type GraphInput, type GraphOutput } from "../query/graph.js";
 import { queryInvestigate, type InvestigateInput, type InvestigateOutput } from "../query/investigate.js";
+import {
+  queryRead,
+  recordExternalRead,
+  type ReadInput,
+  type ReadOutput,
+  type RecordReadInput,
+  type RecordReadOutput,
+} from "../query/read.js";
 import { queryTxDiff, queryTxStatus, type TxDiffInput, type TxStatusOutput } from "../query/tx.js";
 import {
   listMemoryNotes,
@@ -83,6 +91,14 @@ export class CodeMeshEngine {
     return queryInvestigate(this.store, this.syncEngine, this.projectRoot, input);
   }
 
+  read(input: ReadInput): ReadOutput {
+    return queryRead(this.store, this.syncEngine, this.projectRoot, input);
+  }
+
+  recordExternalRead(input: RecordReadInput): RecordReadOutput {
+    return recordExternalRead(this.store, this.syncEngine, input);
+  }
+
   txStatus(sessionId?: string): TxStatusOutput {
     return queryTxStatus(this.store, this.syncEngine, sessionId);
   }
@@ -130,5 +146,6 @@ export type { LocateInput, LocateOutput } from "../query/locate.js";
 export type { OutlineInput, OutlineOutput } from "../query/outline.js";
 export type { GraphInput, GraphOutput } from "../query/graph.js";
 export type { InvestigateInput, InvestigateIntent, InvestigateOutput } from "../query/investigate.js";
+export type { ReadInput, ReadOutput, RecordReadInput, RecordReadOutput } from "../query/read.js";
 export type { TxDiffInput, TxStatusOutput } from "../query/tx.js";
 export type { ListNotesInput, ListNotesOutput, PinNoteInput, PinNoteOutput } from "../query/memory.js";

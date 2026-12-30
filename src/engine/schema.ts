@@ -177,6 +177,16 @@ export function applySchema(db: Database.Database): void {
       PRIMARY KEY (session_id, path, line_start, line_end)
     );
 
+    CREATE TABLE IF NOT EXISTS investigate_ledger (
+      session_id    TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      target_id     TEXT NOT NULL,
+      intent        TEXT NOT NULL,
+      metadata_hash TEXT NOT NULL,
+      tx_id         INTEGER NOT NULL,
+      delivered_at  TEXT NOT NULL,
+      PRIMARY KEY (session_id, target_id, intent)
+    );
+
     -- ═══ MATERIALIZED VIEW CACHE (ATLAS BY TX) ═══
     CREATE TABLE IF NOT EXISTS view_cache (
       cache_key  TEXT PRIMARY KEY,

@@ -54,23 +54,31 @@ node dist/cli.js hook config agy
 All CLI commands emit compact plain text stamped with `[tx:N]` by default (~3× denser than JSON), enforce a hard `maxBytes` budget, and support `--json` for scripts and harnesses:
 
 ```bash
-# 1. Orient once at repo or subsystem level (byte-identical across runs)
+# 1. One-shot source-backed investigation (numbered source + callsites/conditions + callers + tests + unresolved)
+#    Uses the shared session ledger to skip unchanged source & metadata on follow-up calls
+codemesh investigate src/_pytest/runner.py:runtestprotocol --intent modify --budget 4096 --session s1
+
+# 2. Batch multiple targets or skip source if you already read the file via shell (`--no-source`)
+codemesh investigate src/runner.py:runtestprotocol src/runner.py:SetupState --session s1 --budget 6000
+codemesh investigate src/runner.py:runtestprotocol --no-source --intent debug
+
+# 3. Session-deduplicated file/range reads for shell-based agents (shares ledger with `investigate`)
+codemesh read src/main.py:250-400 --session s1
+codemesh session record-read src/runner.py --session s1   # register external cat/sed reads
+
+# 4. Orient once at repo or subsystem level (byte-identical across runs)
 codemesh atlas src
 
-# 2. Batch up to 8 symbol/concept/literal lookups in a single turn
+# 5. Batch up to 8 symbol/concept/literal lookups in a single turn
 codemesh locate -q "FieldInfo.get_default" -q "cannot specify both default and default_factory" --path pydantic
 
-# 3. Inspect a large file's lossless AST outline before calling native Read(path, offset, limit)
-codemesh outline src/engine/mvcc.ts
-
-# 4. Trace callers, callees, imports, extends, and git co-changes
-#    (depth > 3 clamps cleanly; same-file @overload stubs are auto-skipped)
+# 6. Trace callers, callees (with callsites & control-flow conditions), imports, extends, and co-changes
 codemesh graph context.go:Context.AbortWithError --direction out --depth 3
 
-# 5. After edits or merges, see only MODIFIED bodies (with inline preview) vs MOVED shifts
+# 7. After edits or merges, see only MODIFIED bodies (with inline preview) vs MOVED shifts
 codemesh tx diff --since-tx 1
 
-# 6. Pin hash-bound invariants that survive line shifts and auto-mark STALE on body edits
+# 8. Pin hash-bound invariants that survive line shifts and auto-mark STALE on body edits
 codemesh memory pin src/engine/mvcc.ts:CodeMeshStore.computeDiff "Requires sinceTx <= toTx"
 ```
 
@@ -99,41 +107,40 @@ For clients without shell access or long multi-turn sessions (Claude Code, Curso
 ```text
   Disk & Git (Source of Truth)
         │
-        ▼  mtime+size fast-path + language-scoped CAS dedup
+        ▼  mtime+size fast-path + language-scoped CAS dedup + version-aware upgrade
 ┌──────────────────────────────────────────────────────────────────────┐
 │  .codemesh/codemesh.db  (Local SQLite WAL — Zero External Services)  │
 │                                                                      │
 │  Layer A: Content-Addressed Fact Store (CAS)                         │
 │    Keyed by sha256(parserVersion, language, bytes)                   │
 │    Tree-sitter AST -> symbols, Lstart-Lend, signatures, 1-line docs, │
-│    body_hash, imports, extends, receiver-aware calls, AST outline    │
+│    body_hash, imports, extends, typed receiver calls + callsites +   │
+│    enclosing control-flow conditions, AST outline                    │
 │                                                                      │
 │  Layer B: MVCC Snapshot Log (xmin / xmax)                            │
 │    transactions, tx_files, tx_symbols, tx_edges (WHERE xmax IS NULL) │
 │    FTS5 + native trigram FTS, unresolved_imports, memory_notes       │
 │                                                                      │
-│  Layer C: Session Watermarks & Read Ledger                           │
-│    sessions (GC xmin-horizon) + read_ledger (session, path, span,    │
-│    tx_id, file_hash) powering zero-turn `codemesh hook`              │
+│  Layer C: Session Watermarks, Read Ledger & Investigate Ledger       │
+│    sessions (GC xmin-horizon) + read_ledger (exact delivered ranges) │
+│    + investigate_ledger (metadata hashes) powering `codemesh hook`,  │
+│    `codemesh read`, and `codemesh investigate --session`             │
 └──────────────────────────────────────────────────────────────────────┘
         │                                       │
         ▼                                       ▼
   CLI / Optional MCP                      `codemesh hook`
-  (6 orthogonal primitives)               (transparent Read/read_file
-                                           dedup & MVCC delta overlay)
+  (7 orthogonal primitives +              (transparent Read/read_file
+   cross-tool `read` / `session`)          dedup & MVCC delta overlay)
 ```
 
 ### Core Guarantees
 
-- **Zero redundant re-parsing:** Branch switches, reverts, and identical file copies hit CAS with 0 Tree-sitter parses. Keys include `(parserVersion, language, bytes)` so renaming `same.ts → same.py` never collides.
-- **Snapshot isolation (`asOfTx`):** Every MVCC read evaluates `xmin <= tx AND (xmax IS NULL OR xmax > tx)`. Pinned `locate` queries verify disk content hashes before projecting body hits, skipping modified files and flagging incomplete search explicitly rather than mixing snapshots.
-- **Incremental correctness:** Tracks `unresolved_imports` so creating a previously missing imported file automatically invalidates and re-links waiting importers on incremental sync.
-- **Mathematical delta classification (`tx diff`):**
-  - `MODIFIED` (`body_hash` changed) → exact new `Lstart-Lend` + bounded inline numbered source preview (≤ 5 symbols / ≤ 80 lines).
-  - `MOVED` (lines shifted, `body_hash` unchanged) → collapsed summary (`153 symbols shifted by +2L — skip re-read`).
-  - `ADDED` / `DELETED` → exact structural additions and removals.
-- **Safe zero-turn hook (`codemesh hook`):** First reads pass through verbatim; unchanged repeats return a ~180 B `[UNCHANGED]` notice; post-edit re-reads return only the compact MVCC delta; `PreCompact` clears the session ledger; an immediate retry passes through cleanly; and non-indexed repos/files always fail open (`{}`).
-- **Horizon-safe GC (`codemesh gc`):** Prunes dead historical versions while preserving every transaction still referenced by an active session watermark.
+- **Zero redundant re-parsing & automatic upgrades:** Branch switches, reverts, and identical file copies hit CAS with 0 Tree-sitter parses. Keys include `(parserVersion, language, bytes)`, and `engine_meta` persists `index_generation` (`PARSER_VERSION:BINDER_VERSION`) so upgrading Codemesh automatically refreshes stale edges without needing `--force`.
+- **Snapshot isolation (`asOfTx`):** Every MVCC read evaluates `xmin <= tx AND (xmax IS NULL OR xmax > tx)`. Pinned `locate` queries verify disk content hashes before projecting body hits, skipping modified files and flagging incomplete search explicitly.
+- **High-precision call graph & execution semantics:** Resolves typed receivers across TS/JS, Python, Go, and Rust (invalidating bindings on unknown-type reassignment), tracks Go same-package calls, isolates production code from `tests/`/`testing/` fixtures, suppresses container/external-module/local-callback false inferences, stops BFS at speculative `inferred` edges with transitive path confidence, preserves every callsite + enclosing `if`/`except`/`finally`/`for` condition, and invalidates stale `inferred` edges incrementally when new symbols create ambiguity.
+- **Budget-exact session deduplication:** `investigate` and `read` fit source lines strictly within the post-metadata UTF-8 budget *before* recording delivered intervals in `read_ledger`, so follow-up calls fetch only unread line ranges without ever hiding clipped lines or re-emitting unchanged metadata.
+- **Mathematical delta classification (`tx diff`):** `MODIFIED` (`body_hash` changed) returns exact new spans + bounded inline preview; `MOVED` (line shift only) collapses into a 1-line summary.
+- **Safe zero-turn hook (`codemesh hook`):** First reads pass through verbatim; unchanged repeats return a ~180 B `[UNCHANGED]` notice; post-edit re-reads return only the compact MVCC delta; `PreCompact` clears the session ledger; non-indexed repos always fail open (`{}`).
 
 ---
 
@@ -141,10 +148,12 @@ For clients without shell access or long multi-turn sessions (Claude Code, Curso
 
 | Primitive | CLI | MCP Tool | Purpose |
 |---|---|---|---|
+| **Investigate** | `codemesh investigate <target...>` | `codemesh_investigate` | Source-backed, session-deduplicated dossier (1–6 targets): numbered source (or large-class skeleton / `--no-source`), callsites & conditions, callers, relevant tests, unresolved calls; `--intent modify\|understand\|debug`. |
+| **Read / Session** | `codemesh read <target...>` / `session record-read` | *(CLI)* | Session-deduplicated numbered file/range/symbol reader and external read recorder sharing the MVCC `read_ledger` for shell-based agents. |
 | **Atlas** | `codemesh atlas [path]` | `codemesh_atlas` | Canonical module tree, hub files, top symbol spans, inter-module imports, git co-changes, pinned notes. |
-| **Locate** | `codemesh locate -q <q1> -q <q2>` | `codemesh_locate` | Multi-query batched exact + FTS5 + trigram + snapshot-verified body search mapped to enclosing symbols. |
+| **Locate** | `codemesh locate -q <q1> -q <q2>` | `codemesh_locate` | Multi-query batched exact + FTS5 + trigram + snapshot-verified body search with fair per-query budgets and honest cap flags. |
 | **Outline** | `codemesh outline <target...>` | `codemesh_outline` | Lossless CAS AST skeleton for 1–8 files or `path:Symbol` targets; `--since-tx` short-circuits unchanged files. |
-| **Graph** | `codemesh graph <target>` | `codemesh_graph` | Multi-hop callers, callees, `imports`, `extends`, and co-changes (`[resolved]`/`[inferred]`); clamps `depth > 3` and auto-skips `@overload` stubs. |
+| **Graph** | `codemesh graph <target>` | `codemesh_graph` | Production-first DFS call/import/extends tree with callsites, control-flow conditions, path-propagated confidence, and `--include-tests`/`--expand-inferred`. |
 | **Tx** | `codemesh tx status \| diff` | `codemesh_tx` | MVCC `HEAD`/history or structural diff (`--since-tx`, optional `--no-body`). |
 | **Memory** | `codemesh memory pin \| list` | `codemesh_memory` | Hash-pinned invariants bound to file/symbol content hashes with automatic MVCC freshness (`fresh` / `stale` / `deleted`). |
 | **Hook** | `codemesh hook` / `hook config <claude\|agy>` | *(Harness Hook)* | Zero-turn `Read` / `read_file` deduplication & post-edit MVCC delta injection. |
@@ -217,16 +226,16 @@ src/
 ├── harness/
 │   └── read-hook.ts       # Zero-turn MVCC Read-Ledger hook (Claude Code & Antigravity)
 ├── indexer/               # Tree-sitter parsers, import resolver, call binder, outline builder, git-intel, PageRank
-├── query/                 # 6 orthogonal snapshot-isolated query modules
+├── query/                 # 8 snapshot-isolated query modules (atlas, locate, outline, graph, investigate, read, tx, memory)
 ├── format/compact-text.ts # Compact LLM-native plain-text renderer with hard byte budgets
-├── server.ts              # Thin 6-tool MCP stdio adapter
-└── cli.ts                 # Standalone CLI + `codemesh hook`
+├── server.ts              # Thin 7-tool MCP stdio adapter
+└── cli.ts                 # Standalone CLI + `codemesh hook` + `codemesh read` / `session`
 ```
 
 ### Verification & Reproducing Benchmarks
 
 ```bash
-npm run verify                               # TypeScript build + 26 Vitest tests
+npm run verify                               # TypeScript build + 45 Vitest tests
 python3 eval/mvcc_bench.py                   # Deterministic CAS/MVCC micro-benchmark on src/
 python3 eval/dev_workflow_eval.py --help     # Warmup + ABBA 4-turn developer lifecycle benchmark
 python3 eval/deep_research_eval.py --help    # 2x2 Low vs High deep-research quality & citation audit

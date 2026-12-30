@@ -19,6 +19,8 @@ import {
   formatNotesList,
   formatOutline,
   formatPinResult,
+  formatRead,
+  formatRecordRead,
   formatTxDiff,
   formatTxStatus,
 } from "./format/compact-text.js";
@@ -27,9 +29,9 @@ function readVersion(): string {
   try {
     const here = dirname(fileURLToPath(import.meta.url));
     const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf-8")) as { version?: string };
-    return pkg.version ?? "2.3.0";
+    return pkg.version ?? "2.4.0";
   } catch {
-    return "2.3.0";
+    return "2.4.0";
   }
 }
 
@@ -47,8 +49,12 @@ Usage:
                                                         Lossless AST skeleton for 1-8 files or classes
   codemesh graph <target> [--direction out|in|both] [--depth N] [--edge TYPE]... [--include-tests] [--expand-inferred] [--as-of-tx N] [--json]
                                                         Multi-hop callers, callees (with callsites/conditions), imports, extends, co-changes
-  codemesh investigate <target> [--intent modify|understand|debug] [--budget N] [--depth N] [--session ID] [--as-of-tx N] [--json]
-                                                        Source-backed, session-deduplicated dossier (source + deps + tests + unresolved)
+  codemesh investigate <target...> [--intent modify|understand|debug] [--budget N] [--depth N] [--no-source] [--expand-class] [--session ID] [--as-of-tx N] [--json]
+                                                        Source-backed, session-deduplicated dossier (1-6 targets; source + deps + tests + unresolved)
+  codemesh read <target...> [--session ID] [--max-bytes N] [--as-of-tx N] [--json]
+                                                        Session-deduplicated numbered file/range/symbol reader sharing the MVCC read ledger
+  codemesh session record-read <target...> --session ID [--json]
+                                                        Register externally read file/range spans (e.g. from cat/sed) into the session read ledger
   codemesh tx status [--session ID] [--json]            Show MVCC HEAD, sessions, and tx log
   codemesh tx diff [--since-tx N] [--to-tx N] [--path P] [--no-body] [--session ID] [--json]
                                                         Exact MVCC structural diff (modified vs moved)
@@ -73,7 +79,20 @@ interface ParsedArgs {
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string[]>();
-  const booleanFlags = new Set(["json", "force", "no-refs", "no-body", "include-tests", "expand-inferred", "help", "version", "v", "h"]);
+  const booleanFlags = new Set([
+    "json",
+    "force",
+    "no-refs",
+    "no-body",
+    "no-source",
+    "expand-class",
+    "include-tests",
+    "expand-inferred",
+    "help",
+    "version",
+    "v",
+    "h",
+  ]);
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
@@ -99,6 +118,8 @@ function parseArgs(argv: string[]): ParsedArgs {
       }
     } else if (token === "-q" && i + 1 < argv.length) {
       flags.set("query", [...(flags.get("query") ?? []), argv[++i]]);
+    } else if (token === "-t" && i + 1 < argv.length) {
+      flags.set("target", [...(flags.get("target") ?? []), argv[++i]]);
     } else if (token === "-v" || token === "-h") {
       flags.set(token.slice(1), ["true"]);
     } else {
@@ -303,18 +324,57 @@ function main(): void {
       }
 
       case "investigate": {
-        const target = positionals[1];
-        if (!target) throw new Error("Usage: codemesh investigate <target>");
+        const flagTargets = flags.get("target") ?? [];
+        const posTargets = positionals.slice(1);
+        const targets = [...flagTargets, ...posTargets];
+        if (targets.length === 0) throw new Error("Usage: codemesh investigate <target...>");
         const budget = getInt(flags, "budget") ?? getInt(flags, "max-bytes") ?? 4096;
         const out = engine.investigate({
-          target,
+          ...(targets.length === 1 ? { target: targets[0] } : { targets }),
           intent: (getStr(flags, "intent") as InvestigateIntent | undefined) ?? "modify",
           budget,
           depth: getInt(flags, "depth"),
+          includeSource: !flags.has("no-source"),
+          expandClass: flags.has("expand-class"),
           asOfTx: getInt(flags, "as-of-tx"),
           sessionId: getStr(flags, "session"),
         });
         emit(out, formatInvestigate(out, budget));
+        break;
+      }
+
+      case "read": {
+        const targets = positionals.slice(1);
+        if (targets.length === 0) throw new Error("Usage: codemesh read <target...> [--session ID]");
+        const maxBytes = getInt(flags, "max-bytes") ?? getInt(flags, "budget") ?? 16384;
+        const out = engine.read({
+          targets,
+          sessionId: getStr(flags, "session"),
+          asOfTx: getInt(flags, "as-of-tx"),
+          maxBytes,
+        });
+        emit(out, formatRead(out, maxBytes));
+        break;
+      }
+
+      case "session": {
+        const sub = positionals[1];
+        if (sub === "record-read") {
+          const targets = positionals.slice(2);
+          const sessionId = getStr(flags, "session");
+          if (!sessionId || targets.length === 0) {
+            throw new Error("Usage: codemesh session record-read <target...> --session ID");
+          }
+          const out = engine.recordExternalRead({ targets, sessionId });
+          emit(out, formatRecordRead(out));
+        } else if (sub === "clear") {
+          const sessionId = getStr(flags, "session") ?? positionals[2];
+          if (!sessionId) throw new Error("Usage: codemesh session clear --session ID [--path P]");
+          engine.clearReadLedger(sessionId, getStr(flags, "path"));
+          emit({ cleared: true, sessionId }, `cleared read & investigate ledger for session:${sessionId}`);
+        } else {
+          throw new Error(`Unknown session subcommand: ${sub ?? ""} (expected 'record-read' or 'clear')`);
+        }
         break;
       }
 

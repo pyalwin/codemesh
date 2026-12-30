@@ -126,6 +126,12 @@ export declare class CodeMeshStore {
     recordRead(entry: Omit<ReadLedgerEntry, "readAt">): void;
     getReadLedger(sessionId: string): ReadLedgerEntry[];
     clearReadLedger(sessionId: string, path?: string): void;
+    getInvestigateMeta(sessionId: string, targetId: string, intent: string): {
+        metadataHash: string;
+        txId: number;
+        deliveredAt: string;
+    } | null;
+    recordInvestigateMeta(sessionId: string, targetId: string, intent: string, metadataHash: string, txId: number): void;
     getCachedView<T>(cacheKey: string, txId: number): T | null;
     putCachedView(cacheKey: string, txId: number, payload: unknown): void;
     /**

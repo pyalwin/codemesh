@@ -11,7 +11,7 @@ function text(content) {
 export function createServer(engine) {
     const server = new McpServer({
         name: "codemesh",
-        version: "2.3.1",
+        version: "2.4.0",
     });
     // 1. Macro topology
     server.tool("codemesh_atlas", "Repo/dir map: modules, hubs, top symbol spans, imports, co-changes.", {
@@ -60,15 +60,23 @@ export function createServer(engine) {
         sessionId: z.string().optional(),
         maxBytes: z.number().int().min(512).max(131072).optional(),
     }, async (args) => text(formatGraph(engine.graph(args), args.maxBytes)));
-    // 5. Source-backed, session-deduplicated behavioral investigation
-    server.tool("codemesh_investigate", "One-shot source-backed dossier: numbered source (session-deduplicated via MVCC read ledger), resolved deps with callsites & conditions, relevant tests, and explicitly unresolved calls.", {
-        target: z.string().min(1),
+    // 5. Source-backed, session-deduplicated behavioral investigation (supports 1-6 targets)
+    server.tool("codemesh_investigate", "One-shot source-backed dossier (1-6 targets): numbered source + incremental metadata deduplication per session, resolved deps with callsites & conditions, relevant tests, and explicitly unresolved calls.", {
+        target: z.string().min(1).optional(),
+        targets: z.array(z.string().min(1)).min(1).max(6).optional(),
         intent: z.enum(["modify", "understand", "debug"]).optional(),
         budget: z.number().int().min(512).max(65536).optional(),
         depth: z.number().int().min(1).max(2).optional(),
+        includeSource: z.boolean().optional(),
+        expandClass: z.boolean().optional(),
         asOfTx: z.number().int().min(1).optional(),
         sessionId: z.string().optional(),
-    }, async (args) => text(formatInvestigate(engine.investigate(args), args.budget)));
+    }, async (args) => {
+        if (!args.target && (!args.targets || args.targets.length === 0)) {
+            throw new Error("Provide `target` or `targets`");
+        }
+        return text(formatInvestigate(engine.investigate(args), args.budget));
+    });
     // 5. MVCC transaction status & structural delta
     server.tool("codemesh_tx", "MVCC tx status or structural diff (MODIFIED bodies with inline preview vs MOVED line shifts).", {
         action: z.enum(["status", "diff"]),

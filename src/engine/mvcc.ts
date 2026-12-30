@@ -1190,9 +1190,42 @@ export class CodeMeshStore {
   clearReadLedger(sessionId: string, path?: string): void {
     if (path) {
       this.db.prepare("DELETE FROM read_ledger WHERE session_id = ? AND path = ?").run(sessionId, path);
+      this.db
+        .prepare("DELETE FROM investigate_ledger WHERE session_id = ? AND (target_id = ? OR target_id LIKE ?)")
+        .run(sessionId, `file:${path}`, `symbol:${path}:%`);
     } else {
       this.db.prepare("DELETE FROM read_ledger WHERE session_id = ?").run(sessionId);
+      this.db.prepare("DELETE FROM investigate_ledger WHERE session_id = ?").run(sessionId);
     }
+  }
+
+  getInvestigateMeta(
+    sessionId: string,
+    targetId: string,
+    intent: string,
+  ): { metadataHash: string; txId: number; deliveredAt: string } | null {
+    const r = this.db
+      .prepare(
+        "SELECT metadata_hash, tx_id, delivered_at FROM investigate_ledger WHERE session_id = ? AND target_id = ? AND intent = ?",
+      )
+      .get(sessionId, targetId, intent) as
+      | { metadata_hash: string; tx_id: number; delivered_at: string }
+      | undefined;
+    return r ? { metadataHash: r.metadata_hash, txId: r.tx_id, deliveredAt: r.delivered_at } : null;
+  }
+
+  recordInvestigateMeta(sessionId: string, targetId: string, intent: string, metadataHash: string, txId: number): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO investigate_ledger (session_id, target_id, intent, metadata_hash, tx_id, delivered_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id, target_id, intent) DO UPDATE SET
+           metadata_hash = excluded.metadata_hash,
+           tx_id = excluded.tx_id,
+           delivered_at = excluded.delivered_at`,
+      )
+      .run(sessionId, targetId, intent, metadataHash, txId, now);
   }
 
   // ─── Materialized View Cache ──────────────────────────────────────

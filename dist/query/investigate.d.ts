@@ -18,14 +18,20 @@ import type { EdgeConfidence, ResolvedNote, SymbolKind } from "../engine/types.j
 import { type GraphHop } from "./graph.js";
 export type InvestigateIntent = "modify" | "understand" | "debug";
 export interface InvestigateInput {
-    /** Target symbol (`path:Symbol`, `Symbol`, `symbol:...`) or file path. */
-    target: string;
+    /** Single target symbol (`path:Symbol`, `Symbol`, `symbol:...`) or file path. */
+    target?: string;
+    /** Optional batch of 1-6 targets sharing the same budget and session ledger. */
+    targets?: string[];
     intent?: InvestigateIntent;
     /** Maximum UTF-8 byte budget for formatted output (default: 4096). */
     budget?: number;
     maxBytes?: number;
     /** Dependency traversal depth (1-2; defaults to 2 for `understand`, 1 otherwise). */
     depth?: number;
+    /** Include source body (default: true). Set false (`--no-source`) when file was already read via shell. */
+    includeSource?: boolean;
+    /** Expand full source of large classes (>60L) instead of emitting a compact member skeleton (default: false). */
+    expandClass?: boolean;
     asOfTx?: number;
     sessionId?: string;
 }
@@ -50,7 +56,7 @@ export interface DebugPathEntry {
     text: string;
 }
 export interface InvestigateSource {
-    status: "fresh" | "partial_in_session" | "unchanged_in_session" | "modified_since_session" | "unavailable";
+    status: "fresh" | "partial_in_session" | "unchanged_in_session" | "modified_since_session" | "class_skeleton" | "omitted" | "unavailable";
     path: string;
     lineStart: number;
     lineEnd: number;
@@ -67,6 +73,8 @@ export interface InvestigateSource {
         line: number;
         text: string;
     }>;
+    /** Compact member skeleton lines when a large class (>60L) is summarized by default. */
+    skeletonLines?: string[];
     truncatedLines?: number;
     note?: string;
 }
@@ -78,6 +86,9 @@ export interface InvestigateOutput {
     /** Effective UTF-8 byte budget used to fit source and metadata sections. */
     budget: number;
     overloadsSkipped?: number;
+    /** Incremental metadata deduplication state for repeat calls in the same session. */
+    metadataStatus?: "fresh" | "unchanged_in_session" | "modified_since_session";
+    metadataPreviousTxId?: number;
     root?: {
         id: string;
         path: string;
@@ -103,6 +114,8 @@ export interface InvestigateOutput {
     incoming: GraphHop[];
     relevantTests: RelevantTestInfo[];
     unresolvedCalls: UnresolvedCallInfo[];
+    /** Present when multiple targets were investigated in one batched call. */
+    batch?: InvestigateOutput[];
 }
 export interface IntentBudgetProfile {
     defaultDepth: number;
@@ -116,4 +129,6 @@ export interface IntentBudgetProfile {
 export declare function getIntentProfile(intent: InvestigateIntent): IntentBudgetProfile;
 /** Subtract a set of delivered `[start, end]` inclusive intervals from `[rangeStart, rangeEnd]`. */
 export declare function subtractIntervals(range: [number, number], delivered: Array<[number, number]>): Array<[number, number]>;
+/** Merge overlapping/adjacent inclusive line intervals without mutating input tuples. */
+export declare function mergeIntervals(intervals: Array<[number, number]>): Array<[number, number]>;
 export declare function queryInvestigate(store: CodeMeshStore, sync: SyncEngine, projectRoot: string, input: InvestigateInput): InvestigateOutput;
