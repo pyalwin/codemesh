@@ -530,7 +530,13 @@ export function queryInvestigate(
       return a.path.localeCompare(b.path) || (a.lineStart ?? 0) - (b.lineStart ?? 0);
     });
 
-    for (const c of candidates.slice(0, profile.maxTests)) {
+    let ftsIncluded = 0;
+    for (const c of candidates) {
+      if (relevantTests.length >= profile.maxTests) break;
+      if (c.reason === "fts_match") {
+        if (ftsIncluded >= 1) continue;
+        ftsIncluded++;
+      }
       const { tier: _t, score: _s, ...info } = c;
       relevantTests.push(info);
     }

@@ -478,6 +478,16 @@ describe("Phase 1 & 2 review fixes: execution semantics, graph safety, budgets, 
       ].join("\n"),
     );
 
+    writeFileSync(
+      join(root, "testing", "test_teardown_extra.py"),
+      [
+        "def test_teardown_exact_case_one(): pass",
+        "def test_teardown_exact_case_two(): pass",
+        "def test_teardown_exact_case_three(): pass",
+        "def test_teardown_exact_case_four(): pass",
+      ].join("\n"),
+    );
+
     engine = new CodeMeshEngine({ projectRoot: root });
     engine.sync();
 
@@ -486,12 +496,14 @@ describe("Phase 1 & 2 review fixes: execution semantics, graph safety, budgets, 
     expect(understand.outgoing.map((h) => h.name)).toContain("deep_leaf");
     expect(understand.debugPaths).toBeUndefined();
 
-    // `debug` extracts exception/cleanup paths and ranks failure-focused test FIRST ahead of `test_aaa_basic_ok`
+    // `debug` extracts exception/cleanup paths and ranks failure-focused test FIRST ahead of `test_aaa_basic_ok`,
+    // while capping heuristic name-based `fts_match` suggestions to at most 1 per response
     const debug = engine.investigate({ target: "src/teardown.py:teardown_exact", intent: "debug" });
     expect(debug.debugPaths?.some((d) => d.kind === "handler")).toBe(true);
     expect(debug.debugPaths?.some((d) => d.kind === "error")).toBe(true);
     expect(debug.debugPaths?.some((d) => d.kind === "cleanup")).toBe(true);
     expect(debug.relevantTests[0]?.name).toBe("test_zzz_multiple_teardown_failures");
+    expect(debug.relevantTests.filter((t) => t.reason === "fts_match").length).toBeLessThanOrEqual(1);
 
     const debugText = formatInvestigate(debug, 4096);
     expect(debugText).toContain("# Exception & Cleanup Paths");
