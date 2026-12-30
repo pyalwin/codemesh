@@ -11,6 +11,8 @@
  */
 import type { CodeMeshStore } from "./mvcc.js";
 import type { TxKind } from "./types.js";
+/** Combined parser + call-binder generation stored in `engine_meta` to auto-invalidate stale workspaces on upgrade. */
+export declare const INDEX_GENERATION = "v2.3:b2.3";
 export interface SyncOptions {
     /** Force re-evaluation of all files even when mtime/size match. */
     force?: boolean;
@@ -46,8 +48,8 @@ export declare class SyncEngine {
     sync(options?: SyncOptions): SyncResult;
     /**
      * Fast targeted check for specific file paths before serving a read/outline/graph query.
-     * Only triggers a full stat scan if the database is empty; otherwise checks only `relPaths`
-     * and commits an atomic MVCC delta if any of them changed on disk (~5ms).
+     * Only triggers a full stat scan if the database is empty or requires an engine upgrade;
+     * otherwise checks only `relPaths` and commits an atomic MVCC delta if any of them changed (~5ms).
      */
     ensureFreshForPaths(relPaths: string[]): number;
     /** Ensure workspace is synced before global queries (`atlas`, `locate`, `tx diff`). */

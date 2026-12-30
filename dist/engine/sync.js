@@ -13,11 +13,13 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, relative } from "node:path";
 import ignore from "ignore";
 import { getLanguageConfig, getSupportedExtensions } from "../indexer/languages.js";
-import { computeCasKey, parseFileContent } from "../indexer/parser.js";
+import { computeCasKey, parseFileContent, PARSER_VERSION } from "../indexer/parser.js";
 import { ImportResolver } from "../indexer/import-resolver.js";
-import { isTestPath, languageFamilyForPath, materializeFileSymbols, resolveEdgesForFiles, } from "../indexer/call-binder.js";
+import { BINDER_VERSION, isTestPath, languageFamilyForPath, materializeFileSymbols, resolveEdgesForFiles, } from "../indexer/call-binder.js";
 import { analyzeGitHistory, getGitHead } from "../indexer/git-intel.js";
 import { computeLivePageRanks } from "../indexer/pagerank.js";
+/** Combined parser + call-binder generation stored in `engine_meta` to auto-invalidate stale workspaces on upgrade. */
+export const INDEX_GENERATION = `${PARSER_VERSION}:${BINDER_VERSION}`;
 class LazySqliteSymbolLookup {
     store;
     byPathCache = new Map();
@@ -119,6 +121,9 @@ export class SyncEngine {
         const startMs = Date.now();
         const headBefore = this.store.getHeadTx();
         const isInitial = headBefore === 0;
+        const storedGeneration = this.store.getMeta("index_generation");
+        const needsUpgrade = !isInitial && storedGeneration !== INDEX_GENERATION;
+        const forceRefresh = Boolean(options.force || needsUpgrade);
         // Step 1: Fast workspace walk (stat-only, zero file reads for untouched files)
         const ig = this.loadIgnoreRules();
         const diskMap = new Map();
@@ -134,7 +139,7 @@ export class SyncEngine {
             if (!prev) {
                 addedEntries.push(entry);
             }
-            else if (options.force || prev.mtimeMs !== entry.mtimeMs || prev.size !== entry.size) {
+            else if (forceRefresh || prev.mtimeMs !== entry.mtimeMs || prev.size !== entry.size) {
                 candidateModified.push(entry);
             }
         }
@@ -161,7 +166,7 @@ export class SyncEngine {
             }
             const fileHash = computeCasKey(langConfig.name, bytes);
             const prev = liveByPath.get(entry.relPath);
-            if (!isNew && !options.force && prev && prev.fileHash === fileHash && prev.language === langConfig.name) {
+            if (!isNew && !forceRefresh && prev && prev.fileHash === fileHash && prev.language === langConfig.name) {
                 // Content identical (e.g. `touch` or revert to identical bytes) -> refresh stat only
                 statOnlyUpdates.push({ path: entry.relPath, mtimeMs: entry.mtimeMs, size: entry.size });
                 return;
@@ -191,6 +196,9 @@ export class SyncEngine {
             });
         }
         if (toCommit.length === 0 && deletedPaths.length === 0) {
+            if (storedGeneration !== INDEX_GENERATION) {
+                this.store.setMeta("index_generation", INDEX_GENERATION);
+            }
             return {
                 txId: headBefore,
                 changed: false,
@@ -208,7 +216,9 @@ export class SyncEngine {
         const filesAdded = toCommit.filter((c) => c.isNew).length;
         const filesModified = toCommit.length - filesAdded;
         const txKind = options.kind ?? (isInitial ? "full_index" : "incremental");
-        const summary = `+${filesAdded} ~${filesModified} -${deletedPaths.length} files`;
+        const summary = needsUpgrade
+            ? `upgrade(${INDEX_GENERATION}) +${filesAdded} ~${filesModified} -${deletedPaths.length} files`
+            : `+${filesAdded} ~${filesModified} -${deletedPaths.length} files`;
         const gitHead = getGitHead(this.projectRoot);
         let symbolsIndexed = 0;
         let edgesCreated = 0;
@@ -228,7 +238,7 @@ export class SyncEngine {
             }));
             const structuralPaths = [...deletedPaths];
             const bodyOnlyPaths = [];
-            if (isInitial) {
+            if (isInitial || forceRefresh) {
                 for (const item of prepared)
                     structuralPaths.push(item.entry.relPath);
             }
@@ -358,6 +368,7 @@ export class SyncEngine {
                     insStmt.run(u.fromPath, u.specifier, u.isRelative ? 1 : 0, u.language);
                 }
             }
+            this.store.setMeta("index_generation", INDEX_GENERATION);
             return newTx;
         });
         // Step 5: Optional Git intelligence (default on initial full index)
@@ -408,12 +419,13 @@ export class SyncEngine {
     }
     /**
      * Fast targeted check for specific file paths before serving a read/outline/graph query.
-     * Only triggers a full stat scan if the database is empty; otherwise checks only `relPaths`
-     * and commits an atomic MVCC delta if any of them changed on disk (~5ms).
+     * Only triggers a full stat scan if the database is empty or requires an engine upgrade;
+     * otherwise checks only `relPaths` and commits an atomic MVCC delta if any of them changed (~5ms).
      */
     ensureFreshForPaths(relPaths) {
-        if (this.store.getHeadTx() === 0) {
-            return this.sync({ kind: "full_index" }).txId;
+        const head = this.store.getHeadTx();
+        if (head === 0 || this.store.getMeta("index_generation") !== INDEX_GENERATION) {
+            return this.sync({ kind: head === 0 ? "full_index" : "incremental" }).txId;
         }
         let dirty = false;
         for (const rel of relPaths) {

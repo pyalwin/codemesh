@@ -109,6 +109,13 @@ export class CodeMeshStore {
         const tx = this.db.transaction(fn);
         return tx.immediate();
     }
+    getMeta(key) {
+        const row = this.db.prepare("SELECT value FROM engine_meta WHERE key = ?").get(key);
+        return row ? row.value : null;
+    }
+    setMeta(key, value) {
+        this.db.prepare("INSERT OR REPLACE INTO engine_meta (key, value) VALUES (?, ?)").run(key, value);
+    }
     // ─── Transactions ─────────────────────────────────────────────────
     getHeadTx() {
         const row = this.db.prepare("SELECT COALESCE(MAX(tx_id), 0) AS head FROM transactions").get();

@@ -17,6 +17,8 @@ export declare class CodeMeshStore {
     close(): void;
     /** Run a write block inside an atomic SQLite `BEGIN IMMEDIATE` transaction. */
     runAtomic<T>(fn: () => T): T;
+    getMeta(key: string): string | null;
+    setMeta(key: string, value: string): void;
     getHeadTx(): number;
     getTransaction(txId: number): TxRecord | null;
     listTransactions(limit?: number): TxRecord[];

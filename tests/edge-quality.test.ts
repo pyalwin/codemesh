@@ -267,4 +267,128 @@ describe("Edge quality: typed receivers, Go same-package, and production-vs-test
     const testGraph = engine.graph({ target: "tests/test_core.py:test_compute", direction: "out", depth: 1 });
     expect(testGraph.outgoing.map((h) => h.nodeId)).toContain("symbol:pkg/core.py:compute_default");
   });
+
+  it("recognizes testing/ directories and never falls back to cross-file symbols for local callable params or vars", () => {
+    mkdirSync(join(root, "src"), { recursive: true });
+    mkdirSync(join(root, "testing", "python"), { recursive: true });
+    writeFileSync(
+      join(root, "src", "other.py"),
+      [
+        "def func():",
+        "    return 1",
+        "def real_helper():",
+        "    return 2",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "src", "runner.py"),
+      [
+        "from src.other import real_helper",
+        "",
+        "class CallInfo:",
+        "    @classmethod",
+        "    def from_call(cls, func):",
+        "        cb = func",
+        "        return func() + cb() + real_helper()",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "testing", "python", "integration.py"),
+      [
+        "from src.other import real_helper",
+        "",
+        "def unique_test_fn():",
+        "    return real_helper()",
+      ].join("\n"),
+    );
+
+    engine = new CodeMeshEngine({ projectRoot: root });
+    engine.sync();
+
+    // `func()` and `cb()` are local callable bindings -> must NOT link to `src/other.py:func`!
+    const calls = engine.store.getEdges({ fromId: "symbol:src/runner.py:CallInfo.from_call", types: ["calls"] });
+    expect(calls.map((e) => e.toId)).toEqual(["symbol:src/other.py:real_helper"]);
+
+    // `testing/` is recognized as a test directory and omitted by default on production graph queries
+    const g = engine.graph({ target: "src/other.py:real_helper", direction: "in", depth: 1 });
+    expect(g.incoming.map((h) => h.path)).toEqual(["src/runner.py"]);
+    expect(g.omittedTestHops).toBe(1);
+  });
+
+  it("suppresses global fallback when receiver or bare callee comes from an external/stdlib import (e.g. json.load)", () => {
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(
+      join(root, "src", "localpath.py"),
+      [
+        "class LocalPath:",
+        "    def load(self):",
+        "        return None",
+        "",
+        "def loads(raw):",
+        "    return raw",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "src", "cacheprovider.py"),
+      [
+        "import json",
+        "from json import loads",
+        "",
+        "def read_cache(fp, raw):",
+        "    a = json.load(fp)",
+        "    b = loads(raw)",
+        "    return a, b",
+      ].join("\n"),
+    );
+
+    engine = new CodeMeshEngine({ projectRoot: root });
+    engine.sync();
+
+    const calls = engine.store.getEdges({ fromId: "symbol:src/cacheprovider.py:read_cache", types: ["calls"] });
+    expect(calls).toEqual([]);
+  });
+
+  it("auto-invalidates stale workspace indexes on parser/binder upgrade without requiring --force", () => {
+    writeFileSync(
+      join(root, "context.ts"),
+      [
+        "export class Context {",
+        "  get(key: string): string { return key; }",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(root, "app.ts"),
+      [
+        'import { Context } from "./context";',
+        "export function handle(c: Context) {",
+        '  return c.get("id");',
+        "}",
+      ].join("\n"),
+    );
+
+    engine = new CodeMeshEngine({ projectRoot: root });
+    const initRes = engine.sync();
+    expect(initRes.changed).toBe(true);
+
+    // Simulate a workspace indexed by an older Codemesh build (missing `index_generation` and missing the typed edge),
+    // with identical file mtime + size on disk
+    engine.store.db.prepare("DELETE FROM engine_meta WHERE key = 'index_generation'").run();
+    engine.store.db.prepare("DELETE FROM tx_edges WHERE type = 'calls'").run();
+
+    // Non-forced sync must detect the stale index generation and rebuild edges automatically
+    const upgradeRes = engine.sync();
+    expect(upgradeRes.changed).toBe(true);
+    expect(upgradeRes.txId).toBe(initRes.txId + 1);
+
+    const g = engine.graph({ target: "app.ts:handle", direction: "out", depth: 1 });
+    expect(g.outgoing.map((h) => `${h.nodeId}:${h.confidence}`)).toEqual([
+      "symbol:context.ts:Context.get:resolved",
+    ]);
+
+    // Subsequent sync with matching generation is a fast no-op
+    const noopRes = engine.sync();
+    expect(noopRes.changed).toBe(false);
+    expect(noopRes.txId).toBe(upgradeRes.txId);
+  });
 });

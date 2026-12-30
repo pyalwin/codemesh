@@ -102,13 +102,31 @@ function isPascalTypeName(name) {
     return /^[A-Z][A-Za-z0-9_]*$/.test(name) && !/^[A-Z0-9_]+$/.test(name) && !PRIMITIVE_TYPES.has(name);
 }
 class TypeScopeStack {
-    frames = [new Map()];
+    frames = [
+        { types: new Map(), locals: new Set() },
+    ];
     push() {
-        this.frames.push(new Map());
+        this.frames.push({ types: new Map(), locals: new Set() });
     }
     pop() {
         if (this.frames.length > 1)
             this.frames.pop();
+    }
+    declareLocal(varName) {
+        if (!varName || varName === "_" || varName === "self" || varName === "this" || varName === "cls")
+            return;
+        if (this.frames.length <= 1)
+            return;
+        this.frames[this.frames.length - 1].locals.add(varName);
+    }
+    hasLocal(varName) {
+        if (!varName)
+            return false;
+        for (let i = this.frames.length - 1; i >= 1; i--) {
+            if (this.frames[i].locals.has(varName))
+                return true;
+        }
+        return false;
     }
     bind(varName, rawType) {
         if (!varName || varName === "_" || varName === "self" || varName === "this" || varName === "cls")
@@ -116,13 +134,13 @@ class TypeScopeStack {
         const bare = extractBareTypeName(rawType);
         if (!bare)
             return;
-        this.frames[this.frames.length - 1].set(varName, bare);
+        this.frames[this.frames.length - 1].types.set(varName, bare);
     }
     lookup(varName) {
         if (!varName)
             return null;
         for (let i = this.frames.length - 1; i >= 0; i--) {
-            const hit = this.frames[i].get(varName);
+            const hit = this.frames[i].types.get(varName);
             if (hit)
                 return hit;
         }
@@ -251,8 +269,13 @@ function walkTS(root, lines, symbols, imports, extendsList, calls) {
     const typeEnv = new TypeScopeStack();
     const bindTsParams = (fnNode) => {
         const params = fnNode.childForFieldName("parameters");
-        if (!params)
+        if (!params) {
+            // Single-arg JS arrow function `cb => cb()`
+            const single = fnNode.childForFieldName("parameter");
+            if (single?.type === "identifier")
+                typeEnv.declareLocal(single.text);
             return;
+        }
         for (let i = 0; i < params.namedChildCount; i++) {
             const p = params.namedChild(i);
             if (!p)
@@ -260,9 +283,19 @@ function walkTS(root, lines, symbols, imports, extendsList, calls) {
             if (p.type === "required_parameter" || p.type === "optional_parameter") {
                 const pat = p.childForFieldName("pattern");
                 const typeAnn = p.childForFieldName("type");
-                if (pat?.type === "identifier" && typeAnn) {
-                    typeEnv.bind(pat.text, typeAnn.text.replace(/^:\s*/, ""));
+                if (pat?.type === "identifier") {
+                    typeEnv.declareLocal(pat.text);
+                    if (typeAnn)
+                        typeEnv.bind(pat.text, typeAnn.text.replace(/^:\s*/, ""));
                 }
+            }
+            else if (p.type === "identifier") {
+                typeEnv.declareLocal(p.text);
+            }
+            else if (p.type === "rest_pattern") {
+                const id = p.namedChildren.find((c) => c.type === "identifier");
+                if (id)
+                    typeEnv.declareLocal(id.text);
             }
         }
     };
@@ -499,6 +532,7 @@ function walkTS(root, lines, symbols, imports, extendsList, calls) {
                 const typeAnn = node.childForFieldName("type");
                 const val = node.childForFieldName("value");
                 if (nameNode?.type === "identifier") {
+                    typeEnv.declareLocal(nameNode.text);
                     if (typeAnn)
                         typeEnv.bind(nameNode.text, typeAnn.text.replace(/^:\s*/, ""));
                     else
@@ -547,9 +581,11 @@ function walkTS(root, lines, symbols, imports, extendsList, calls) {
                 const fn = node.childForFieldName("function") ?? node.childForFieldName("constructor");
                 if (fn) {
                     if (fn.type === "identifier") {
+                        const isLocal = typeEnv.hasLocal(fn.text);
                         calls.push({
                             callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                             receiver: null,
+                            ...(isLocal ? { calleeIsLocal: true } : {}),
                             callee: fn.text,
                             lineNumber: node.startPosition.row + 1,
                         });
@@ -594,17 +630,36 @@ function walkPython(root, lines, symbols, imports, extendsList, calls) {
             const p = params.namedChild(i);
             if (!p)
                 continue;
-            if (p.type === "typed_parameter") {
+            if (p.type === "identifier") {
+                typeEnv.declareLocal(p.text);
+            }
+            else if (p.type === "default_parameter") {
+                const nameNode = p.childForFieldName("name");
+                if (nameNode?.type === "identifier")
+                    typeEnv.declareLocal(nameNode.text);
+            }
+            else if (p.type === "typed_parameter") {
                 const nameNode = p.namedChildren.find((c) => c.type === "identifier");
                 const typeNode = p.childForFieldName("type");
-                if (nameNode && typeNode)
-                    typeEnv.bind(nameNode.text, typeNode.text);
+                if (nameNode) {
+                    typeEnv.declareLocal(nameNode.text);
+                    if (typeNode)
+                        typeEnv.bind(nameNode.text, typeNode.text);
+                }
             }
             else if (p.type === "typed_default_parameter") {
                 const nameNode = p.childForFieldName("name");
                 const typeNode = p.childForFieldName("type");
-                if (nameNode?.type === "identifier" && typeNode)
-                    typeEnv.bind(nameNode.text, typeNode.text);
+                if (nameNode?.type === "identifier") {
+                    typeEnv.declareLocal(nameNode.text);
+                    if (typeNode)
+                        typeEnv.bind(nameNode.text, typeNode.text);
+                }
+            }
+            else if (p.type === "list_splat_pattern" || p.type === "dictionary_splat_pattern") {
+                const id = p.namedChildren.find((c) => c.type === "identifier");
+                if (id)
+                    typeEnv.declareLocal(id.text);
             }
         }
     };
@@ -800,6 +855,7 @@ function walkPython(root, lines, symbols, imports, extendsList, calls) {
                 const typeNode = node.childForFieldName("type");
                 const right = node.childForFieldName("right");
                 if (left?.type === "identifier") {
+                    typeEnv.declareLocal(left.text);
                     if (typeNode)
                         typeEnv.bind(left.text, typeNode.text);
                     else
@@ -811,9 +867,11 @@ function walkPython(root, lines, symbols, imports, extendsList, calls) {
                 const fn = node.childForFieldName("function");
                 if (fn) {
                     if (fn.type === "identifier") {
+                        const isLocal = typeEnv.hasLocal(fn.text);
                         calls.push({
                             callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                             receiver: null,
+                            ...(isLocal ? { calleeIsLocal: true } : {}),
                             callee: fn.text,
                             lineNumber: node.startPosition.row + 1,
                         });
@@ -866,6 +924,7 @@ function walkGo(root, lines, symbols, imports, extendsList, calls) {
             for (let j = 0; j < p.namedChildCount; j++) {
                 const ch = p.namedChild(j);
                 if (ch && ch.type === "identifier" && ch !== typeNode) {
+                    typeEnv.declareLocal(ch.text);
                     typeEnv.bind(ch.text, typeNode.text);
                 }
             }
@@ -1037,6 +1096,13 @@ function walkGo(root, lines, symbols, imports, extendsList, calls) {
             case "short_var_declaration": {
                 const left = node.childForFieldName("left");
                 const right = node.childForFieldName("right");
+                if (left) {
+                    for (let i = 0; i < left.namedChildCount; i++) {
+                        const id = left.namedChild(i);
+                        if (id?.type === "identifier")
+                            typeEnv.declareLocal(id.text);
+                    }
+                }
                 if (left && right && left.namedChildCount === 1 && right.namedChildCount === 1) {
                     const id = left.namedChild(0);
                     const val = right.namedChild(0);
@@ -1050,6 +1116,7 @@ function walkGo(root, lines, symbols, imports, extendsList, calls) {
                 const typeNode = node.childForFieldName("type");
                 const val = node.childForFieldName("value");
                 if (nameNode?.type === "identifier") {
+                    typeEnv.declareLocal(nameNode.text);
                     if (typeNode)
                         typeEnv.bind(nameNode.text, typeNode.text);
                     else if (val)
@@ -1060,9 +1127,11 @@ function walkGo(root, lines, symbols, imports, extendsList, calls) {
             case "call_expression": {
                 const fn = node.childForFieldName("function");
                 if (fn?.type === "identifier") {
+                    const isLocal = typeEnv.hasLocal(fn.text);
                     calls.push({
                         callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                         receiver: null,
+                        ...(isLocal ? { calleeIsLocal: true } : {}),
                         callee: fn.text,
                         lineNumber: node.startPosition.row + 1,
                     });
@@ -1111,8 +1180,11 @@ function walkRust(root, lines, symbols, imports, extendsList, calls) {
             const pat = p.childForFieldName("pattern");
             const typeNode = p.childForFieldName("type");
             const varName = pat?.type === "identifier" ? pat.text : pat?.type === "mutable_specifier" ? null : pat?.namedChildren.find((c) => c.type === "identifier")?.text;
-            if (varName && typeNode)
-                typeEnv.bind(varName, typeNode.text);
+            if (varName) {
+                typeEnv.declareLocal(varName);
+                if (typeNode)
+                    typeEnv.bind(varName, typeNode.text);
+            }
         }
     };
     const inferRustExprType = (expr) => {
@@ -1266,6 +1338,7 @@ function walkRust(root, lines, symbols, imports, extendsList, calls) {
                 const val = node.childForFieldName("value");
                 const varName = pat?.type === "identifier" ? pat.text : pat?.namedChildren.find((c) => c.type === "identifier")?.text;
                 if (varName) {
+                    typeEnv.declareLocal(varName);
                     if (typeNode)
                         typeEnv.bind(varName, typeNode.text);
                     else
@@ -1276,9 +1349,11 @@ function walkRust(root, lines, symbols, imports, extendsList, calls) {
             case "call_expression": {
                 const fn = node.childForFieldName("function");
                 if (fn?.type === "identifier") {
+                    const isLocal = typeEnv.hasLocal(fn.text);
                     calls.push({
                         callerQualifiedName: callableStack[callableStack.length - 1] ?? null,
                         receiver: null,
+                        ...(isLocal ? { calleeIsLocal: true } : {}),
                         callee: fn.text,
                         lineNumber: node.startPosition.row + 1,
                     });
@@ -1443,7 +1518,7 @@ function walkGeneric(root, lines, symbols, imports, extendsList, calls) {
 }
 // ─── Public Entry Point ─────────────────────────────────────────────
 /** Bump whenever parser extraction semantics change so CAS invalidates cleanly. */
-export const PARSER_VERSION = "v2.2";
+export const PARSER_VERSION = "v2.3";
 /**
  * Deterministic CAS cache key incorporating parser version, grammar language,
  * and raw file bytes. Prevents cross-language collisions (e.g. renaming

@@ -11,7 +11,7 @@
  */
 import type { CasFileFacts } from "../engine/types.js";
 /** Bump whenever parser extraction semantics change so CAS invalidates cleanly. */
-export declare const PARSER_VERSION = "v2.2";
+export declare const PARSER_VERSION = "v2.3";
 /**
  * Deterministic CAS cache key incorporating parser version, grammar language,
  * and raw file bytes. Prevents cross-language collisions (e.g. renaming

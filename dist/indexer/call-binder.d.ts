@@ -30,6 +30,7 @@ export interface SymbolLookup {
     findUniqueMethodByLeaf(langFam: string, leaf: string, excludeTests?: boolean): SymbolStub | null;
     findUniqueClassByName(langFam: string, leaf: string, excludeTests?: boolean): SymbolStub | null;
 }
+export declare const BINDER_VERSION = "b2.3";
 /** Identify test/spec files across TS/JS, Python, Go, Rust, Java, and C/C++. */
 export declare function isTestPath(path: string): boolean;
 export declare function languageFamilyForPath(path: string): string;

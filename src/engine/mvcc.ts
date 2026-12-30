@@ -223,6 +223,15 @@ export class CodeMeshStore {
     return tx.immediate();
   }
 
+  getMeta(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM engine_meta WHERE key = ?").get(key) as { value: string } | undefined;
+    return row ? row.value : null;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO engine_meta (key, value) VALUES (?, ?)").run(key, value);
+  }
+
   // ─── Transactions ─────────────────────────────────────────────────
 
   getHeadTx(): number {

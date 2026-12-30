@@ -44,6 +44,8 @@ export interface CasCall {
     receiver: string | null;
     /** Locally inferred receiver type name from parameter annotations or constructors (e.g. "Context", "GlobBuilder"). */
     receiverType?: string | null;
+    /** True when a bare call invokes a locally bound parameter or variable rather than a module/global callable. */
+    calleeIsLocal?: boolean;
     /** Bare callee identifier (e.g. "get_default", "validate"). */
     callee: string;
     lineNumber: number;

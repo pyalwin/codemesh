@@ -78,10 +78,12 @@ export interface SymbolLookup {
   findUniqueClassByName(langFam: string, leaf: string, excludeTests?: boolean): SymbolStub | null;
 }
 
+export const BINDER_VERSION = "b2.3";
+
 /** Identify test/spec files across TS/JS, Python, Go, Rust, Java, and C/C++. */
 export function isTestPath(path: string): boolean {
   const norm = path.replace(/\\/g, "/");
-  if (/(^|\/)(tests?|__tests__|specs?|fixtures?|testdata|benchmarks?)\//i.test(norm)) return true;
+  if (/(^|\/)(tests?|testing|__tests__|specs?|fixtures?|testdata|benchmarks?)\//i.test(norm)) return true;
   if (/(_test\.go|\.test\.[jt]sx?|\.spec\.[jt]sx?|_test\.rs|_test\.py)$/i.test(norm)) return true;
   const base = norm.slice(norm.lastIndexOf("/") + 1);
   if (/^test_.*\.py$/i.test(base) || /^Test[A-Z].*\.java$/.test(base)) return true;
@@ -209,17 +211,28 @@ export function resolveEdgesForFiles(
   const importedFilesByPath = new Map<string, Set<string>>();
   // localAlias -> { targetPath, importedName }
   const importBindingsByPath = new Map<string, Map<string, { targetPath: string; imported: string }>>();
+  // Local identifiers bound to external / stdlib (unresolved) imports, so Strategy 4 never guesses repo symbols for them
+  const externalBindingsByPath = new Map<string, Set<string>>();
   const extendsMap = new Map<string, Array<{ baseId: string; basePath: string; baseName: string }>>();
 
   for (const unit of targetFiles) {
     const impFiles = new Set<string>();
     const bindings = new Map<string, { targetPath: string; imported: string }>();
+    const extBindings = new Set<string>();
     importedFilesByPath.set(unit.path, impFiles);
     importBindingsByPath.set(unit.path, bindings);
+    externalBindingsByPath.set(unit.path, extBindings);
 
     for (const imp of unit.facts.imports) {
       const resolvedPath = resolver.resolve(imp, unit.path, unit.facts.language);
       if (!resolvedPath) {
+        for (const b of imp.bindings) {
+          if (b.local && b.local !== "*") extBindings.add(b.local);
+        }
+        if (imp.bindings.length === 0 && !imp.isRelative) {
+          const tail = imp.specifier.split(/[/.:]+/).filter(Boolean).pop();
+          if (tail && /^[A-Za-z_][A-Za-z0-9_]*$/.test(tail)) extBindings.add(tail);
+        }
         if (unresolvedOut) {
           unresolvedOut.push({
             fromPath: unit.path,
@@ -362,6 +375,7 @@ export function resolveEdgesForFiles(
 
     const impFiles = importedFilesByPath.get(unit.path) ?? new Set<string>();
     const bindings = importBindingsByPath.get(unit.path) ?? new Map<string, { targetPath: string; imported: string }>();
+    const externalBindings = externalBindingsByPath.get(unit.path) ?? new Set<string>();
 
     const goDir = unitFam === "go" ? (unit.path.lastIndexOf("/") === -1 ? "." : unit.path.slice(0, unit.path.lastIndexOf("/"))) : null;
     const goSiblings = goDir ? (goFilesByDir.get(goDir) ?? []).filter((p) => p !== unit.path && (!excludeTests || !isTestPath(p))) : [];
@@ -479,7 +493,8 @@ export function resolveEdgesForFiles(
       }
 
       // Strategy 3: Bare call -> same file, same-package Go siblings, explicit import binding, then imported files
-      if (!target && !call.receiver) {
+      // (skipped when callee is a locally bound parameter or variable shadowing module/global scope)
+      if (!target && !call.receiver && !call.calleeIsLocal) {
         const localHit = localByName.get(call.callee) ?? localByLeaf.get(call.callee);
         if (localHit) {
           target = localHit;
@@ -514,7 +529,26 @@ export function resolveEdgesForFiles(
       }
 
       // Strategy 4: Same-language-family unique match (explicitly marked `inferred`; prod files never infer into tests)
-      if (!target && !BUILTIN_NOISE.has(call.callee)) {
+      // Suppressed for local callable parameters/variables, external/stdlib imported modules & symbols (e.g. `json.load`),
+      // and known internal module namespaces (`mod.fn` when `mod` does not define `fn`).
+      const receiverIsExternal =
+        Boolean(call.receiver) &&
+        externalBindings.has(call.receiver!) &&
+        !bindings.has(call.receiver!) &&
+        !localByName.has(call.receiver!);
+      const receiverIsKnownNamespace = Boolean(call.receiver) && bindings.get(call.receiver!)?.imported === "*";
+      const receiverTypeIsExternal = Boolean(call.receiverType) && externalBindings.has(call.receiverType!);
+      const bareCalleeIsExternal = !call.receiver && externalBindings.has(call.callee);
+
+      if (
+        !target &&
+        !call.calleeIsLocal &&
+        !receiverIsExternal &&
+        !receiverIsKnownNamespace &&
+        !receiverTypeIsExternal &&
+        !bareCalleeIsExternal &&
+        !BUILTIN_NOISE.has(call.callee)
+      ) {
         const g = call.receiver
           ? lookup.findUniqueMethodByLeaf(unitFam, call.callee, excludeTests)
           : lookup.findUniqueByName(unitFam, call.callee, excludeTests);
