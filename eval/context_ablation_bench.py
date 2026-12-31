@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Controlled 5-Arm Live Context Ablation Benchmark for CodeMesh v2.5.0.
+Controlled 6-Arm Live Context Ablation Benchmark for CodeMesh v2.5.0.
 
-Measures real cumulative input tokens, cached vs. uncached input tokens, billed USD,
+Measures real cumulative input tokens, cached vs. uncached input tokens, CLI-reported USD,
 peak turn input, output tokens, model calls, wall-clock time, prefix-cache stability,
 and independent hidden acceptance scores across two real open-source repos (gin, hono).
 
@@ -12,11 +12,14 @@ Arms:
   C  codemesh_obs_full  Append-only `--resume` session with CodeMesh nav + `obs record/get` compression
   D  codemesh_bounded   Stateless 3-layer bounded harness driven by real `dist/cli.js context` + `obs`
   E  fs_bounded         Stateless 3-layer bounded harness with plain filesystem tools + `obs` (control)
+  F  codemesh_epoch     Append-only within adaptive epochs, with managed checkpoints
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict, dataclass
+import math
 from collections import OrderedDict
 from hashlib import sha256
 import json
@@ -1004,6 +1007,68 @@ PROTOCOL_F = BASE_JSON_RULE + (
 
 # ─── Claude CLI Caller ──────────────────────────────────────────────
 
+@dataclass(frozen=True)
+class EpochPolicy:
+    max_turns: int = 20
+    min_turns: int = 5
+    floor: int = 24000
+    hard_limit: int = 48000
+    multiplier: float = 2.0
+
+    def __post_init__(self):
+        if not 1 <= self.min_turns <= self.max_turns:
+            raise ValueError("Require 1 <= minimum turns <= maximum turns")
+        if not 1 <= self.floor <= self.hard_limit or not math.isfinite(self.multiplier) or self.multiplier < 1:
+            raise ValueError("Require 1 <= floor <= hard limit and a finite multiplier >= 1")
+
+    def ceiling(self, base: int) -> int:
+        return min(self.hard_limit, max(self.floor, math.ceil(self.multiplier * base)))
+
+    def trigger(self, turns: int, last: int, base: int) -> str | None:
+        # Usage is measured after a request. The threshold applies to the next decision.
+        if last >= self.hard_limit:
+            return "hard_limit"
+        if turns >= self.max_turns:
+            return "turn_limit"
+        if turns >= self.min_turns and last >= self.ceiling(base):
+            return "growth"
+        return None
+
+
+def system_prefix(built: dict[str, Any]) -> str:
+    # All three renderers already include the protocol in L1's Rules section.
+    return built["layer1"] + ("\n\n" + built["layer2"] if built["layer2"] else "")
+
+
+@dataclass
+class SessionCost:
+    """Claude Code reports per-request usage but session totals on --resume."""
+    previous: float = 0.0
+    outputs: int = 0
+
+    def add(self, response: dict[str, Any], mode: str) -> float:
+        raw = response["raw_total_cost_usd"]
+        if not math.isfinite(raw) or raw < 0:
+            raise ValueError("Invalid Claude CLI cost")
+        out = response["output_tokens"]
+        reported = response.get("model_output_tokens")
+        if mode == "auto":
+            # Compare independent token counters, never infer semantics from cost increases.
+            if not self.outputs or reported == self.outputs + out:
+                mode = "session"
+            elif reported == out:
+                mode = "invocation"
+            else:
+                raise ValueError("Ambiguous CLI cost scope. Check modelUsage or specify --cost-mode.")
+        delta = raw - self.previous if mode == "session" else raw
+        if delta < -1e-10:
+            raise ValueError("Claude session cost decreased. Check --cost-mode and CLI version.")
+        response["cost_scope"] = mode
+        self.previous = raw
+        self.outputs += out
+        return max(0.0, delta)
+
+
 def call_claude(
     prompt: str,
     system_prompt: str,
@@ -1041,7 +1106,12 @@ def call_claude(
     if res.returncode != 0:
         raise RuntimeError(f"claude exited {res.returncode}: {res.stderr.strip() or res.stdout[:400]}")
     data = json.loads(res.stdout)
-    u = data.get("usage", {})
+    if data.get("is_error") or data.get("subtype", "success") != "success":
+        raise RuntimeError(f"Claude failed: {str(data.get('result', ''))[:300]}")
+    if not data.get("session_id") or (resume_sid and data["session_id"] != resume_sid):
+        raise RuntimeError("Missing or changed Claude session ID")
+    u = data["usage"]
+    models = data.get("modelUsage") or {}
     inp = int(u.get("input_tokens", 0))
     cc = int(u.get("cache_creation_input_tokens", 0))
     cr = int(u.get("cache_read_input_tokens", 0))
@@ -1049,7 +1119,9 @@ def call_claude(
     return {
         "session_id": data.get("session_id"),
         "result": str(data.get("result", "")),
-        "raw_total_cost_usd": float(data.get("total_cost_usd", 0.0)),
+        "raw_total_cost_usd": float(data["total_cost_usd"]),
+        "model_output_tokens": sum(v["outputTokens"] for v in models.values()) if models else None,
+        "models": sorted(models),
         "input_tokens": inp,
         "cache_creation_input_tokens": cc,
         "cache_read_input_tokens": cr,
@@ -1075,13 +1147,14 @@ def run_arm(
     max_turns_p1: int,
     max_turns_p2: int,
     out_dir: Path,
-    epoch_turns_limit: int = 10,
-    epoch_token_ceiling: int = 10000,
+    policy: EpochPolicy = EpochPolicy(),
+    cost_mode: str = "auto",
 ) -> dict[str, Any]:
     arm_name = ARM_NAMES[arm]
     arm_dir = out_dir / task_name / f"{arm}_{arm_name}"
     arm_dir.mkdir(parents=True, exist_ok=True)
     trace_path = arm_dir / "trace.jsonl"
+    trace_path.touch(exist_ok=False)
 
     tmp_root = Path(tempfile.mkdtemp(prefix=f"cm-v25-{task_name}-{arm}-"))
     obs_only_root = Path(tempfile.mkdtemp(prefix=f"cm-v25-obs-{task_name}-{arm}-")) if arm == "E" else None
@@ -1137,7 +1210,8 @@ def run_arm(
 
         # Accounting accumulators
         resume_sid: str | None = None
-        prev_cum_cost = 0.0
+        session_cost = SessionCost()
+        resolved_models: set[str] = set()
         total_cost_usd = 0.0
         total_input = 0
         total_cache_read = 0
@@ -1159,6 +1233,7 @@ def run_arm(
         tests_run = 0
         epoch_num = 1
         epoch_turns = 0
+        epoch_base = 0
         last_turn_input = 0
         compactions = 0
         epoch_sys_prompt = PROTOCOL_F
@@ -1167,6 +1242,11 @@ def run_arm(
         phase_status: dict[str, str] = {}
 
         def record_trace(entry: dict[str, Any]) -> None:
+            entry.update(raw_total_cost_usd=resp["raw_total_cost_usd"], cost_scope=resp["cost_scope"],
+                         model_output_tokens=resp["model_output_tokens"], models=resp["models"])
+            if arm == "F":
+                entry.update(epoch=epoch_num, epoch_turn=epoch_turns, epoch_base=epoch_base,
+                             epoch_ceiling=policy.ceiling(epoch_base), compaction_reason=trigger)
             with trace_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
@@ -1375,6 +1455,7 @@ def run_arm(
             done_flag = False
             consecutive_parse_err = 0
             for t in range(1, max_turns + 1):
+                trigger = None
                 if arm in ("A", "B", "C"):
                     sys_prompt = PROTOCOL_A if arm == "A" else (PROTOCOL_B if arm == "B" else PROTOCOL_C)
                     if t == 1:
@@ -1391,14 +1472,6 @@ def run_arm(
                     )
                     if resume_sid is None:
                         resume_sid = resp["session_id"]
-                    raw_c = resp["raw_total_cost_usd"]
-                    if raw_c >= prev_cum_cost:
-                        turn_cost = raw_c - prev_cum_cost
-                        prev_cum_cost = raw_c
-                    else:
-                        turn_cost = raw_c
-                        prev_cum_cost = raw_c
-                    total_cost_usd += turn_cost
                     p_hash = None
                 elif arm == "D":
                     built_res = run_codemesh(tmp_root, ["context", "build", "--session", cm_sid, "--json"])
@@ -1414,22 +1487,13 @@ def run_arm(
                     for ev in built["stats"]["autoEvicted"]:
                         evicted_seen.add(ev)
                         auto_evictions += 1
-                    sys_prompt = (
-                        PROTOCOL_D
-                        + "\n\n"
-                        + built["layer1"]
-                        + ("\n\n" + built["layer2"] if built["layer2"] else "")
-                    )
+                    sys_prompt = system_prefix(built)
                     user_msg = f"{built['layer3']}\n\n## Last Action Result\n{last_action_result}\n\nRespond with your next JSON action."
                     resp = call_claude(prompt=user_msg, system_prompt=sys_prompt, model=model, resume_sid=None, cwd=str(tmp_root))
-                    turn_cost = resp["raw_total_cost_usd"]
-                    total_cost_usd += turn_cost
                 elif arm == "F":
-                    should_compact = resume_sid is not None and (
-                        epoch_turns >= epoch_turns_limit or last_turn_input >= epoch_token_ceiling
-                    )
-                    if should_compact:
-                        run_codemesh(tmp_root, ["context", "checkpoint", "--session", cm_sid, "--force"])
+                    trigger = policy.trigger(epoch_turns, last_turn_input, epoch_base)
+                    if trigger:
+                        run_codemesh(tmp_root, ["context", "checkpoint", "--session", cm_sid, "--force"]).check_returncode()
                         built_res = run_codemesh(tmp_root, ["context", "build", "--session", cm_sid, "--json"])
                         if built_res.returncode != 0:
                             raise RuntimeError(f"context build failed: {built_res.stderr}")
@@ -1443,16 +1507,11 @@ def run_arm(
                             evicted_seen.add(ev)
                             auto_evictions += 1
                         resume_sid = None
-                        prev_cum_cost = 0.0
+                        session_cost = SessionCost()
                         epoch_turns = 0
                         epoch_num += 1
                         compactions += 1
-                        epoch_sys_prompt = (
-                            PROTOCOL_F
-                            + "\n\n"
-                            + built["layer1"]
-                            + ("\n\n" + built["layer2"] if built["layer2"] else "")
-                        )
+                        epoch_sys_prompt = system_prefix(built)
                         parts = [
                             f"[EPOCH {epoch_num} COMPACTED CHECKPOINT]",
                             built["layer3"],
@@ -1483,14 +1542,8 @@ def run_arm(
                     )
                     if resume_sid is None:
                         resume_sid = resp["session_id"]
-                    raw_c = resp["raw_total_cost_usd"]
-                    if raw_c >= prev_cum_cost:
-                        turn_cost = raw_c - prev_cum_cost
-                        prev_cum_cost = raw_c
-                    else:
-                        turn_cost = raw_c
-                        prev_cum_cost = raw_c
-                    total_cost_usd += turn_cost
+                    if epoch_turns == 0:
+                        epoch_base = resp["total_input_tokens"]
                     epoch_turns += 1
                     last_turn_input = resp["total_input_tokens"]
                 else:
@@ -1501,17 +1554,15 @@ def run_arm(
                         if prefix_hashes:
                             prefix_rotations += 1
                         prefix_hashes.append(p_hash)
-                    sys_prompt = (
-                        PROTOCOL_E
-                        + "\n\n"
-                        + built["layer1"]
-                        + ("\n\n" + built["layer2"] if built["layer2"] else "")
-                    )
+                    sys_prompt = system_prefix(built)
                     user_msg = f"{built['layer3']}\n\n## Last Action Result\n{last_action_result}\n\nRespond with your next JSON action."
                     resp = call_claude(prompt=user_msg, system_prompt=sys_prompt, model=model, resume_sid=None, cwd=str(tmp_root))
-                    turn_cost = resp["raw_total_cost_usd"]
-                    total_cost_usd += turn_cost
 
+                if arm in ("D", "E"):
+                    session_cost = SessionCost()
+                turn_cost = session_cost.add(resp, cost_mode)
+                resolved_models.update(resp["models"])
+                total_cost_usd += turn_cost
                 model_calls += 1
                 total_input += resp["total_input_tokens"]
                 total_cache_read += resp["cache_read_input_tokens"]
@@ -1574,6 +1625,9 @@ def run_arm(
             "arm": arm,
             "arm_name": arm_name,
             "model": model,
+            "resolved_models": sorted(resolved_models),
+            "epoch_policy": asdict(policy) if arm == "F" else None,
+            "cost_mode": cost_mode,
             "phase_status": phase_status,
             "model_calls": model_calls,
             "total_input_tokens": total_input,
@@ -1663,7 +1717,7 @@ def render_report(results: list[dict[str, Any]], out_dir: Path) -> None:
         lines.extend([
             f"## Task: `{task_name}`",
             "",
-            "| Arm | Config | Hidden | Regress | Calls | Total In | Cache Hit | Uncached | Peak In | Output | Billed USD | Wall (s) | Rot/Cmp | Obs Raw->Sum |",
+            "| Arm | Config | Hidden | Regress | Calls | Total In | Cache Hit | Uncached | Peak In | Output | CLI USD | Wall (s) | Rot/Cmp | Obs Raw->Sum |",
             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for r in rows:
@@ -1683,7 +1737,7 @@ def render_report(results: list[dict[str, Any]], out_dir: Path) -> None:
         lines.extend([
             "## Combined Totals Across Tasks",
             "",
-            "| Arm | Config | Hidden | Regress | Calls | Total In | Cache Hit | Uncached | Max Peak In | Output | Billed USD | Wall (s) |",
+            "| Arm | Config | Hidden | Regress | Calls | Total In | Cache Hit | Uncached | Max Peak In | Output | CLI USD | Wall (s) |",
             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for arm in arms_present:
@@ -1719,13 +1773,19 @@ def main() -> None:
     parser.add_argument("--model", default="sonnet")
     parser.add_argument("--max-turns-p1", type=int, default=16)
     parser.add_argument("--max-turns-p2", type=int, default=14)
-    parser.add_argument("--epoch-turns", type=int, default=10, help="Arm F max turns per epoch before compaction")
-    parser.add_argument("--epoch-ceiling", type=int, default=10000, help="Arm F token ceiling triggering compaction on next turn")
+    parser.add_argument("--epoch-turns", type=int, default=20, help="Arm F max turns per epoch before compaction")
+    parser.add_argument("--epoch-ceiling", type=int, default=24000, help="Minimum adaptive threshold, in input tokens")
+    parser.add_argument("--epoch-hard-limit", type=int, default=48000, help="Trigger on next turn regardless of minimum age")
+    parser.add_argument("--epoch-min-turns", type=int, default=5)
+    parser.add_argument("--epoch-multiplier", type=float, default=2.0)
+    parser.add_argument("--cost-mode", choices=["auto", "session", "invocation"], default="auto")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--append", action="store_true", help="Merge with existing summary.json")
     parser.add_argument("--out-dir", default=str(REPO_ROOT / "eval" / "results" / "v25-context-ablation"))
     args = parser.parse_args()
 
+    policy = EpochPolicy(args.epoch_turns, args.epoch_min_turns, args.epoch_ceiling,
+                         args.epoch_hard_limit, args.epoch_multiplier)
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     arms = [a.strip().upper() for a in args.arms.split(",") if a.strip()]
     for t in tasks:
@@ -1758,8 +1818,8 @@ def main() -> None:
                 max_turns_p1=args.max_turns_p1,
                 max_turns_p2=args.max_turns_p2,
                 out_dir=out_dir,
-                epoch_turns_limit=args.epoch_turns,
-                epoch_token_ceiling=args.epoch_ceiling,
+                policy=policy,
+                cost_mode=args.cost_mode,
             )
             results = [r for r in results if not (r["task"] == task_name and r["arm"] == arm)]
             results.append(res)
