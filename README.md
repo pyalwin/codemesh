@@ -88,6 +88,13 @@ codemesh context init --session s1 --task "Fix retry teardown behavior"
 codemesh context add --session s1 --kind decision "Keep checkpoint boundaries deterministic"
 codemesh context focus --session s1 src/_pytest/runner.py:runtestprotocol --pin
 codemesh context build --session s1
+
+# 10. Transparent v2.6 layer (zero agent modifications, zero LLM calls)
+codemesh context select --task "Add GetStringOrDefault matching GetString" --session s1 --budget 3500
+codemesh context should-compact --session s1 --current-tokens 28000 --epoch-turns 8 --provider anthropic_5m
+codemesh wrap --session s1 -- pytest -q                  # compress bulky/failing logs + link failing source
+codemesh shim install                                     # optional PATH shims (pytest, go, cargo, vitest, jest, npx)
+codemesh proxy --provider anthropic --port 8787           # ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 ```
 
 ### 4. Optional MCP Server Configuration
@@ -159,14 +166,16 @@ For clients without shell access or long multi-turn sessions (Claude Code, Curso
 | **Investigate** | `codemesh investigate <target...>` | `codemesh_investigate` | Source-backed, session-deduplicated dossier (1–6 targets): numbered source (or large-class skeleton / `--no-source`), callsites & conditions, callers, relevant tests, unresolved calls; `--intent modify\|understand\|debug`. |
 | **Read / Session** | `codemesh read <target...>` / `session record-read` | *(CLI)* | Session-deduplicated numbered file/range/symbol reader and external read recorder sharing the MVCC `read_ledger` for shell-based agents. |
 | **Observations** | `codemesh obs record \| get \| list` | *(CLI)* | Deterministic multi-framework log/test/build/diff compressor (zero LLM calls) backed by a SQLite archive (`obs-XXXX`) for paged/grep retrieval. |
-| **Context** | `codemesh context init \| add \| done \| focus \| evict \| checkpoint \| build` | *(CLI)* | Three-layer prefix-cache-safe working context (L1 frozen, L2 checkpointed, L3 active source + deltas + observations) with LRU eviction and MVCC staleness checks. |
+| **Context** | `codemesh context init \| add \| done \| focus \| evict \| checkpoint \| build \| select \| should-compact` | *(CLI)* | Three-layer prefix-cache-safe working context (L1 frozen, L2 checkpointed, L3 active source), zero-LLM automatic task-to-symbol selection, and cache-aware break-even compaction decisions. |
+| **Wrap / Shim** | `codemesh wrap -- <cmd...>` / `shim install` | *(CLI)* | Transparent command wrapper and PATH shims that archive bulky/failing test output (`obs-XXXX`) and link failing locations to source spans while preserving exit codes. |
+| **API Proxy** | `codemesh proxy [--provider anthropic\|openai]` | *(HTTP Proxy)* | Zero-dependency reverse proxy with memoized tail-only compression, duplicate read dedup, byte-identical `<codemesh_auto_context>` injection, SSE usage sniffing, and `/_codemesh/stats`. |
 | **Atlas** | `codemesh atlas [path]` | `codemesh_atlas` | Canonical module tree, hub files, top symbol spans, inter-module imports, git co-changes, pinned notes. |
 | **Locate** | `codemesh locate -q <q1> -q <q2>` | `codemesh_locate` | Multi-query batched exact + FTS5 + trigram + snapshot-verified body search with fair per-query budgets and honest cap flags. |
 | **Outline** | `codemesh outline <target...>` | `codemesh_outline` | Lossless CAS AST skeleton for 1–8 files or `path:Symbol` targets; `--since-tx` short-circuits unchanged files. |
 | **Graph** | `codemesh graph <target>` | `codemesh_graph` | Production-first DFS call/import/extends tree with callsites, control-flow conditions, path-propagated confidence, and `--include-tests`/`--expand-inferred`. |
 | **Tx** | `codemesh tx status \| diff` | `codemesh_tx` | MVCC `HEAD`/history or structural diff (`--since-tx`, optional `--no-body`). |
 | **Memory** | `codemesh memory pin \| list` | `codemesh_memory` | Hash-pinned invariants bound to file/symbol content hashes with automatic MVCC freshness (`fresh` / `stale` / `deleted`). |
-| **Hook** | `codemesh hook` / `hook config <claude\|agy>` | *(Harness Hook)* | Zero-turn `Read` / `read_file` deduplication & post-edit MVCC delta injection. |
+| **Hook** | `codemesh hook` / `hook config <claude\|agy>` | *(Harness Hook)* | Zero-turn `Read`/`read_file` deduplication, post-edit MVCC delta injection, and Claude `Bash` transparent test wrapping + shell-read ledger registration. |
 | **Lifecycle** | `codemesh index \| sync \| gc` | *(CLI)* | Initial index, fast `mtime+size` incremental sync, horizon-safe MVCC vacuum. |
 
 ---
@@ -234,21 +243,26 @@ src/
 │   ├── sync.ts            # mtime+size fast-path, language-scoped CAS dedup, unresolved-import invalidation
 │   └── index.ts           # Embeddable CodeMeshEngine facade
 ├── context/
-│   ├── compressor.ts      # Deterministic multi-framework observation compressor (zero LLM calls)
-│   └── manager.ts         # Three-layer prefix-cache-safe ContextManager (L1/L2/L3 + LRU + MVCC staleness)
+│   ├── compressor.ts        # Deterministic multi-framework observation compressor (zero LLM calls)
+│   ├── compaction-policy.ts # Cache-aware economic break-even compaction model (Anthropic 5m/1h, OpenAI)
+│   ├── selector.ts          # Zero-LLM automatic context selector + failing-source linker
+│   └── manager.ts           # Three-layer prefix-cache-safe ContextManager (L1/L2/L3 + LRU + MVCC staleness)
 ├── harness/
-│   └── read-hook.ts       # Zero-turn MVCC Read-Ledger hook (Claude Code & Antigravity)
-├── indexer/               # Tree-sitter parsers, import resolver, call binder, outline builder, git-intel, PageRank
-├── query/                 # 8 snapshot-isolated query modules (atlas, locate, outline, graph, investigate, read, tx, memory)
-├── format/compact-text.ts # Compact LLM-native plain-text renderer with hard byte budgets
-├── server.ts              # Thin 7-tool MCP stdio adapter
-└── cli.ts                 # Standalone CLI + `codemesh hook` + `read` / `session` / `obs` / `context`
+│   ├── read-hook.ts         # Zero-turn MVCC Read/Bash hook (Claude Code & Antigravity)
+│   ├── cmd-wrap.ts          # Transparent command wrapper, shell read parser, and PATH shim installer
+│   └── api-proxy.ts         # Zero-dependency transparent HTTP API reverse proxy with /_codemesh/stats
+├── indexer/                 # Tree-sitter parsers, import resolver, call binder, outline builder, git-intel, PageRank
+├── query/                   # 8 snapshot-isolated query modules (atlas, locate, outline, graph, investigate, read, tx, memory)
+├── format/compact-text.ts   # Compact LLM-native plain-text renderer with hard byte budgets
+├── server.ts                # Thin 7-tool MCP stdio adapter
+└── cli.ts                   # Standalone CLI + `hook` / `wrap` / `shim` / `proxy` / `obs` / `context`
 ```
 
 ### Verification & Reproducing Benchmarks
 
 ```bash
-npm run verify                               # TypeScript build + 54 Vitest tests
+npm run verify                               # TypeScript build + 61 Vitest tests
+python3 -m unittest discover -s eval -p test_context_ablation_bench.py
 python3 eval/mvcc_bench.py                   # Deterministic CAS/MVCC micro-benchmark on src/
 python3 eval/dev_workflow_eval.py --help     # Warmup + ABBA 4-turn developer lifecycle benchmark
 python3 eval/deep_research_eval.py --help    # 2x2 Low vs High deep-research quality & citation audit

@@ -25,7 +25,7 @@ function text(content: string) {
 export function createServer(engine: CodeMeshEngine): McpServer {
   const server = new McpServer({
     name: "codemesh",
-    version: "2.5.0",
+    version: "2.6.0",
   });
 
   // 1. Macro topology

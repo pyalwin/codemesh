@@ -1234,6 +1234,39 @@ export class CodeMeshStore {
     removeWorkingSetItem(sessionId, target) {
         return this.db.prepare("DELETE FROM working_set WHERE session_id = ? AND target = ?").run(sessionId, target).changes > 0;
     }
+    getProxyRewrite(sessionId, rewriteKey) {
+        const r = this.db
+            .prepare(`SELECT session_id, rewrite_key, rewritten_text, obs_id, raw_bytes, rewritten_bytes, created_at
+         FROM proxy_rewrites WHERE session_id = ? AND rewrite_key = ?`)
+            .get(sessionId, rewriteKey);
+        if (!r)
+            return null;
+        return {
+            sessionId: r.session_id,
+            rewriteKey: r.rewrite_key,
+            rewrittenText: r.rewritten_text,
+            obsId: r.obs_id,
+            rawBytes: r.raw_bytes,
+            rewrittenBytes: r.rewritten_bytes,
+            createdAt: r.created_at,
+        };
+    }
+    putProxyRewrite(record) {
+        this.ensureSession(record.sessionId, this.getHeadTx());
+        const now = new Date().toISOString();
+        this.db
+            .prepare(`INSERT INTO proxy_rewrites (
+           session_id, rewrite_key, rewritten_text, obs_id, raw_bytes, rewritten_bytes, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id, rewrite_key) DO UPDATE SET
+           rewritten_text = excluded.rewritten_text,
+           obs_id = excluded.obs_id,
+           raw_bytes = excluded.raw_bytes,
+           rewritten_bytes = excluded.rewritten_bytes,
+           created_at = excluded.created_at`)
+            .run(record.sessionId, record.rewriteKey, record.rewrittenText, record.obsId, record.rawBytes, record.rewrittenBytes, now);
+        return { ...record, createdAt: now };
+    }
     // ─── Materialized View Cache ──────────────────────────────────────
     getCachedView(cacheKey, txId) {
         const row = this.db

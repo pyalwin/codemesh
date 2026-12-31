@@ -9,7 +9,7 @@
  * notes, session watermarks, and xmin-horizon-safe garbage collection.
  */
 import Database from "better-sqlite3";
-import type { CasFileFacts, CompressedObservationSummary, ContextEntryKind, ContextEntryRecord, ContextEntryStatus, ContextStateRecord, EdgeType, GcResult, MemoryNote, NoteStatus, ObservationKind, ObservationMeta, ObservationRecord, ObservationSlice, ReadLedgerEntry, ResolvedNote, SessionRecord, SymbolKind, TxDiff, TxEdge, TxFile, TxKind, TxRecord, TxSymbol, WorkingSetItem, WorkingSetState } from "./types.js";
+import type { CasFileFacts, CompressedObservationSummary, ContextEntryKind, ContextEntryRecord, ContextEntryStatus, ContextStateRecord, EdgeType, GcResult, MemoryNote, NoteStatus, ObservationKind, ObservationMeta, ObservationRecord, ObservationSlice, ProxyRewriteRecord, ReadLedgerEntry, ResolvedNote, SessionRecord, SymbolKind, TxDiff, TxEdge, TxFile, TxKind, TxRecord, TxSymbol, WorkingSetItem, WorkingSetState } from "./types.js";
 export declare class CodeMeshStore {
     readonly db: Database.Database;
     readonly dbPath: string;
@@ -167,6 +167,8 @@ export declare class CodeMeshStore {
     listWorkingSet(sessionId: string, state?: WorkingSetState): WorkingSetItem[];
     markWorkingSetEvicted(sessionId: string, target: string, evictedTurn: number, evictedTx: number): boolean;
     removeWorkingSetItem(sessionId: string, target: string): boolean;
+    getProxyRewrite(sessionId: string, rewriteKey: string): ProxyRewriteRecord | null;
+    putProxyRewrite(record: Omit<ProxyRewriteRecord, "createdAt">): ProxyRewriteRecord;
     getCachedView<T>(cacheKey: string, txId: number): T | null;
     putCachedView(cacheKey: string, txId: number, payload: unknown): void;
     /**

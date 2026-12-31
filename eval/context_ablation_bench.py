@@ -55,6 +55,7 @@ ARM_NAMES = {
     "D": "codemesh_bounded",
     "E": "fs_bounded",
     "F": "codemesh_epoch",
+    "G": "codemesh_v26_auto",
 }
 
 # ─── Hidden Acceptance Suites ───────────────────────────────────────
@@ -1014,6 +1015,11 @@ PROTOCOL_F = BASE_JSON_RULE + (
     "- {\"action\":\"done\",\"summary\":\"concise summary\"}\n"
 )
 
+PROTOCOL_G = PROTOCOL_C + (
+    "Note: CodeMesh v2.6 automatically pre-selects relevant source anchors and MVCC diffs at the start of each phase "
+    "(zero extra tool turns), archives test output with failing-source excerpts, and compacts only at cache break-even.\n"
+)
+
 
 # ─── Claude CLI Caller ──────────────────────────────────────────────
 
@@ -1176,9 +1182,9 @@ def run_arm(
     try:
         clone_workspace(task_cfg, tmp_root)
 
-        # Pre-index for CodeMesh arms (B, C, D, F) — tracked separately from task elapsed
+        # Pre-index for CodeMesh arms (B, C, D, F, G) — tracked separately from task elapsed
         index_ms = 0
-        if arm in ("B", "C", "D", "F"):
+        if arm in ("B", "C", "D", "F", "G"):
             idx_t0 = time.monotonic()
             idx_res = run_codemesh(tmp_root, ["index"])
             if idx_res.returncode != 0:
@@ -1187,7 +1193,7 @@ def run_arm(
             print(f"  indexed in {index_ms}ms: {idx_res.stdout.strip()}", flush=True)
 
         fs_ctx: FsBoundedContext | None = None
-        if arm in ("D", "F"):
+        if arm in ("D", "F", "G"):
             run_codemesh(
                 tmp_root,
                 [
@@ -1198,7 +1204,7 @@ def run_arm(
                     "--task",
                     task_cfg["phase1_prompt"],
                     "--rules",
-                    PROTOCOL_D if arm == "D" else PROTOCOL_F,
+                    PROTOCOL_D if arm == "D" else (PROTOCOL_F if arm == "F" else PROTOCOL_G),
                     "--l1-budget",
                     str(DEFAULT_L1_BUDGET),
                     "--l2-budget",
@@ -1246,7 +1252,7 @@ def run_arm(
         epoch_base = 0
         last_turn_input = 0
         compactions = 0
-        epoch_sys_prompt = PROTOCOL_F
+        epoch_sys_prompt = PROTOCOL_F if arm == "F" else PROTOCOL_G
         recent_edits: list[str] = []
         last_action_result = "(start of task — inspect the repository to begin)"
         phase_status: dict[str, str] = {}
@@ -1254,9 +1260,10 @@ def run_arm(
         def record_trace(entry: dict[str, Any]) -> None:
             entry.update(raw_total_cost_usd=resp["raw_total_cost_usd"], cost_scope=resp["cost_scope"],
                          model_output_tokens=resp["model_output_tokens"], models=resp["models"])
-            if arm == "F":
+            if arm in ("F", "G"):
                 entry.update(epoch=epoch_num, epoch_turn=epoch_turns, epoch_base=epoch_base,
-                             epoch_ceiling=policy.ceiling(epoch_base), compaction_reason=trigger)
+                             epoch_ceiling=policy.ceiling(epoch_base) if arm == "F" else None,
+                             compaction_reason=trigger)
             with trace_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
@@ -1276,13 +1283,13 @@ def run_arm(
                     return "error: grep requires non-empty `pattern`", False
                 return fs_grep(tmp_root, pat, str(action.get("path", "") or "")), False
 
-            if act == "atlas" and arm in ("B", "C", "D", "F"):
+            if act == "atlas" and arm in ("B", "C", "D", "F", "G"):
                 p = str(action.get("path", "") or "")
                 args = ["atlas"] + ([p] if p else [])
                 res = run_codemesh(tmp_root, args)
                 return clip_utf8(res.stdout or res.stderr, 4096), False
 
-            if act == "locate" and arm in ("B", "C", "D", "F"):
+            if act == "locate" and arm in ("B", "C", "D", "F", "G"):
                 q = str(action.get("query", "") or "")
                 if not q:
                     return "error: locate requires `query`", False
@@ -1293,7 +1300,7 @@ def run_arm(
                 res = run_codemesh(tmp_root, args)
                 return clip_utf8(res.stdout or res.stderr, 4096), False
 
-            if act == "investigate" and arm in ("B", "C", "D", "F"):
+            if act == "investigate" and arm in ("B", "C", "D", "F", "G"):
                 target = str(action.get("target", "") or "")
                 if not target:
                     return "error: investigate requires `target`", False
@@ -1305,7 +1312,7 @@ def run_arm(
                     args.append("--no-source")
                 res = run_codemesh(tmp_root, args)
                 out = res.stdout or res.stderr
-                if arm in ("D", "F") and res.returncode == 0 and "NOT FOUND" not in out:
+                if arm in ("D", "F", "G") and res.returncode == 0 and "NOT FOUND" not in out:
                     if target in evicted_seen:
                         rehydrations += 1
                         evicted_seen.discard(target)
@@ -1336,7 +1343,7 @@ def run_arm(
                             return f"focused {target} into L3 Active Source: {fres.stdout.strip()}", False
                         return f"error: {fres.stderr.strip() or fres.stdout.strip()}", False
                     res = run_codemesh(tmp_root, ["read", target, "--session", cm_sid, "--max-bytes", "12288"])
-                    if arm == "F" and res.returncode == 0:
+                    if arm in ("F", "G") and res.returncode == 0:
                         if target in evicted_seen:
                             rehydrations += 1
                             evicted_seen.discard(target)
@@ -1350,11 +1357,11 @@ def run_arm(
                 if not p or old is None or new is None:
                     return "error: edit requires `path`, `old`, and `new`", False
                 ok, msg, ctx_s, ctx_e = apply_edit(tmp_root, p, str(old), str(new))
-                if ok and arm in ("B", "C", "D", "F"):
+                if ok and arm in ("B", "C", "D", "F", "G"):
                     run_codemesh(tmp_root, ["sync"])
-                    if arm in ("D", "F"):
+                    if arm in ("D", "F", "G"):
                         run_codemesh(tmp_root, ["context", "focus", "--session", cm_sid, f"{p}:{ctx_s}-{ctx_e}"])
-                    if arm == "F":
+                    if arm in ("F", "G"):
                         excerpt = clip_utf8(f"{p} L{ctx_s}-{ctx_e}\n- {old}\n+ {new}", 600)
                         recent_edits.append(excerpt)
                         del recent_edits[:-3]
@@ -1368,11 +1375,11 @@ def run_arm(
                 if not p or content is None:
                     return "error: create_file requires `path` and `content`", False
                 ok, msg, line_cnt = create_file(tmp_root, p, str(content))
-                if ok and arm in ("B", "C", "D", "F"):
+                if ok and arm in ("B", "C", "D", "F", "G"):
                     run_codemesh(tmp_root, ["sync"])
-                    if arm in ("D", "F"):
+                    if arm in ("D", "F", "G"):
                         run_codemesh(tmp_root, ["context", "focus", "--session", cm_sid, f"{p}:1-{min(line_cnt, 160)}"])
-                    if arm == "F":
+                    if arm in ("F", "G"):
                         recent_edits.append(clip_utf8(f"created {p} ({line_cnt}L)", 600))
                         del recent_edits[:-3]
                 elif ok and arm == "E" and fs_ctx is not None:
@@ -1384,7 +1391,7 @@ def run_arm(
                 rc, raw = run_repo_tests(tmp_root, task_cfg["test_cmd"], timeout=120)
                 if arm in ("A", "B"):
                     return f"exit:{rc}\n" + clip_utf8(raw, RAW_TEST_CAP_BYTES), False
-                elif arm in ("C", "D", "F"):
+                elif arm in ("C", "D", "F", "G"):
                     obs_res = run_codemesh(
                         tmp_root,
                         ["obs", "record", "--session", cm_sid, "--cmd", " ".join(task_cfg["test_cmd"]), "--exit", str(rc), "--json"],
@@ -1395,7 +1402,20 @@ def run_arm(
                     data = json.loads(obs_res.stdout)
                     obs_raw_bytes += int(data["rawBytes"])
                     obs_summary_bytes += int(data["summaryBytes"])
-                    return data["summaryText"], False
+                    summary_out = data["summaryText"]
+                    if arm == "G" and rc != 0 and data.get("summaryJson", {}).get("failureGroups"):
+                        fg_json = json.dumps(data["summaryJson"]["failureGroups"])
+                        link_script = (
+                            f"import {{ CodeMeshEngine, linkFailureContext }} from {json.dumps(str(REPO_ROOT / 'dist' / 'engine' / 'index.js'))};"
+                            f"const e = new CodeMeshEngine({{ projectRoot: {json.dumps(str(tmp_root))} }});"
+                            f"try {{ const out = linkFailureContext(e.store, e.syncEngine, e.projectRoot, JSON.parse({json.dumps(fg_json)}), 1000);"
+                            "if (out) process.stdout.write(out); } finally { e.close(); }"
+                        )
+                        lnk = subprocess.run(["node", "--input-type=module", "-e", link_script],
+                                             cwd=str(tmp_root), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+                        if lnk.returncode == 0 and lnk.stdout.strip():
+                            summary_out += "\n\n" + lnk.stdout.strip()
+                    return summary_out, False
                 else:
                     assert fs_ctx is not None
                     data = fs_ctx.record_obs(" ".join(task_cfg["test_cmd"]), rc, raw)
@@ -1403,7 +1423,7 @@ def run_arm(
                     obs_summary_bytes += int(data["summaryBytes"])
                     return data["summaryText"], False
 
-            if act == "obs_get" and arm in ("C", "D", "E", "F"):
+            if act == "obs_get" and arm in ("C", "D", "E", "F", "G"):
                 obs_id = str(action.get("obs_id", "") or "")
                 if not obs_id:
                     return "error: obs_get requires `obs_id`", False
@@ -1453,9 +1473,9 @@ def run_arm(
         ]:
             if phase_name == "phase2":
                 inject_colleague_edit(tmp_root, task_cfg)
-                if arm in ("B", "C", "D", "F"):
+                if arm in ("B", "C", "D", "F", "G"):
                     run_codemesh(tmp_root, ["sync"])
-                if arm in ("D", "F"):
+                if arm in ("D", "F", "G"):
                     run_codemesh(tmp_root, ["context", "add", "--session", cm_sid, "--kind", "constraint", "PHASE 2 REVIEW: " + phase_prompt])
                 elif arm == "E":
                     assert fs_ctx is not None
@@ -1500,8 +1520,38 @@ def run_arm(
                     sys_prompt = system_prefix(built)
                     user_msg = f"{built['layer3']}\n\n## Last Action Result\n{last_action_result}\n\nRespond with your next JSON action."
                     resp = call_claude(prompt=user_msg, system_prompt=sys_prompt, model=model, resume_sid=None, cwd=str(tmp_root))
-                elif arm == "F":
-                    trigger = policy.trigger(epoch_turns, last_turn_input, epoch_base)
+                elif arm in ("F", "G"):
+                    if arm == "F":
+                        trigger = policy.trigger(epoch_turns, last_turn_input, epoch_base)
+                    elif resume_sid is not None and epoch_turns > 0:
+                        remaining_turns = (
+                            (max_turns_p1 - t + 1) + max_turns_p2
+                            if phase_name == "phase1"
+                            else (max_turns_p2 - t + 1)
+                        )
+                        sc = run_codemesh(
+                            tmp_root,
+                            [
+                                "context",
+                                "should-compact",
+                                "--session",
+                                cm_sid,
+                                "--current-tokens",
+                                str(last_turn_input),
+                                "--epoch-turns",
+                                str(epoch_turns),
+                                "--epoch-base",
+                                str(epoch_base),
+                                "--remaining-turns",
+                                str(remaining_turns),
+                                "--provider",
+                                "anthropic_5m",
+                                "--json",
+                            ],
+                        )
+                        if sc.returncode == 0:
+                            sc_data = json.loads(sc.stdout)
+                            trigger = sc_data["reason"] if sc_data.get("shouldCompact") else None
                     if trigger:
                         run_codemesh(tmp_root, ["context", "checkpoint", "--session", cm_sid, "--force"]).check_returncode()
                         built_res = run_codemesh(tmp_root, ["context", "build", "--session", cm_sid, "--json"])
@@ -1532,11 +1582,18 @@ def run_arm(
                             parts.append(f"## {phase_name.upper()} TASK\n{phase_prompt}")
                         parts.append(f"## Last Action Result\n{last_action_result}\n\nRespond with your next JSON action.")
                         user_msg = "\n\n".join(parts)
-                        print(f"  [epoch {epoch_num}] compacted prior turns (total compactions={compactions})", flush=True)
+                        print(f"  [epoch {epoch_num}] compacted prior turns ({trigger}, total compactions={compactions})", flush=True)
                     else:
                         p_hash = prefix_hashes[-1] if prefix_hashes else None
                         if t == 1:
                             user_msg = f"## {phase_name.upper()} TASK\n{phase_prompt}"
+                            if arm == "G":
+                                sel_res = run_codemesh(
+                                    tmp_root,
+                                    ["context", "select", "--task", phase_prompt, "--session", cm_sid, "--budget", "3500"],
+                                )
+                                if sel_res.returncode == 0 and sel_res.stdout.strip():
+                                    user_msg += f"\n\n<codemesh_auto_context>\n{sel_res.stdout.strip()}\n</codemesh_auto_context>"
                             if phase_name == "phase2":
                                 user_msg += f"\n\n## Last Action Result\n{last_action_result}"
                         else:
@@ -1636,7 +1693,15 @@ def run_arm(
             "arm_name": arm_name,
             "model": model,
             "resolved_models": sorted(resolved_models),
-            "epoch_policy": asdict(policy) if arm == "F" else None,
+            "epoch_policy": (
+                asdict(policy)
+                if arm == "F"
+                else (
+                    {"mode": "economic_breakeven", "provider": "anthropic_5m", "floor": 24000, "hard_limit": 48000}
+                    if arm == "G"
+                    else None
+                )
+            ),
             "cost_mode": cost_mode,
             "phase_status": phase_status,
             "model_calls": model_calls,
@@ -1721,7 +1786,7 @@ def render_report(results: list[dict[str, Any]], out_dir: Path) -> None:
     for r in results:
         by_task.setdefault(r["task"], []).append(r)
 
-    lines = ["# CodeMesh v2.5 — 6-Arm Live Context Ablation Benchmark", ""]
+    lines = ["# CodeMesh v2.6 — Live Context Ablation Benchmark", ""]
     for task_name, rows in by_task.items():
         rows.sort(key=lambda x: x["arm"])
         lines.extend([

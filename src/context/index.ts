@@ -22,4 +22,28 @@ export {
   type RecordObservationInput,
 } from "./manager.js";
 
+export {
+  CACHE_PRICING_PRESETS,
+  estimateTokens,
+  evaluateCompaction,
+  type CachePricingModel,
+  type CachePricingPreset,
+  type CompactionDecision,
+  type CompactionEvalInput,
+  type CompactionPolicyConfig,
+  type CompactionReason,
+} from "./compaction-policy.js";
+
+export {
+  extractTaskSignals,
+  formatSelectedContext,
+  linkFailureContext,
+  selectContext,
+  type SelectContextInput,
+  type SelectContextOutput,
+  type SelectedSymbolEntry,
+  type TaskSignals,
+  type TestAnchor,
+} from "./selector.js";
+
 export { OBS_ID_PLACEHOLDER } from "../engine/types.js";

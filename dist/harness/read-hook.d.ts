@@ -20,6 +20,8 @@ export interface HookOptions {
     minLines?: number;
     /** Max UTF-8 bytes for an inline MVCC delta replacement (default: 4096). */
     maxDeltaBytes?: number;
+    /** Optional path to compiled `dist/cli.js` enabling transparent `PreToolUse(Bash)` command wrapping. */
+    cliBinPath?: string;
 }
 type HarnessProtocol = "claude" | "agy";
 interface NormalizedHookEvent {
@@ -29,6 +31,7 @@ interface NormalizedHookEvent {
     cwd?: string;
     toolName?: string;
     rawPath?: string;
+    command?: string;
     reqStart?: number;
     reqEnd?: number;
     /** Actual observed range from PostToolUse (when available, e.g. Claude `tool_response.file`). */

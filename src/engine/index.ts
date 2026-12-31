@@ -18,7 +18,17 @@ import type {
   SessionRecord,
   TxDiff,
 } from "./types.js";
-import { ContextManager, type RecordObservationInput } from "../context/index.js";
+import {
+  ContextManager,
+  evaluateCompaction,
+  selectContext,
+  type CompactionDecision,
+  type CompactionEvalInput,
+  type CompactionPolicyConfig,
+  type RecordObservationInput,
+  type SelectContextInput,
+  type SelectContextOutput,
+} from "../context/index.js";
 import { queryAtlas, type AtlasInput, type AtlasOutput } from "../query/atlas.js";
 import { queryLocate, type LocateInput, type LocateOutput } from "../query/locate.js";
 import { queryOutline, type OutlineInput, type OutlineOutput } from "../query/outline.js";
@@ -167,6 +177,14 @@ export class CodeMeshEngine {
 
   listObservations(sessionId: string, limit = 50): ObservationMeta[] {
     return this.context(sessionId).listObservations(limit);
+  }
+
+  selectContext(input: SelectContextInput): SelectContextOutput {
+    return selectContext(this.store, this.syncEngine, this.projectRoot, input);
+  }
+
+  evaluateCompaction(input: CompactionEvalInput, config?: CompactionPolicyConfig): CompactionDecision {
+    return evaluateCompaction(input, config);
   }
 }
 

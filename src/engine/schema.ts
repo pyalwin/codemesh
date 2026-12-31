@@ -7,7 +7,7 @@
 
 import type Database from "better-sqlite3";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export function applySchema(db: Database.Database): void {
   db.pragma("journal_mode = WAL");
@@ -252,6 +252,17 @@ export function applySchema(db: Database.Database): void {
       PRIMARY KEY (session_id, target)
     );
     CREATE INDEX IF NOT EXISTS idx_working_set_session ON working_set(session_id, state, last_used_turn);
+
+    CREATE TABLE IF NOT EXISTS proxy_rewrites (
+      session_id      TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+      rewrite_key     TEXT NOT NULL,
+      rewritten_text  TEXT,
+      obs_id          TEXT,
+      raw_bytes       INTEGER NOT NULL,
+      rewritten_bytes INTEGER NOT NULL,
+      created_at      TEXT NOT NULL,
+      PRIMARY KEY (session_id, rewrite_key)
+    );
 
     -- ═══ MATERIALIZED VIEW CACHE (ATLAS BY TX) ═══
     CREATE TABLE IF NOT EXISTS view_cache (

@@ -114,5 +114,12 @@ export declare class ContextManager {
         force?: boolean;
         interval?: number;
     }): CheckpointResult;
+    /**
+     * Read-only token estimate of a compacted checkpoint plus harness overhead.
+     * Never increments turns, checkpoints, evicts working_set items, or syncs.
+     */
+    estimateCompactedTokens(opts?: {
+        baseOverheadTokens?: number;
+    }): number;
     build(opts?: ContextBuildOptions): BuiltContext;
 }

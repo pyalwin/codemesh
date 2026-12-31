@@ -294,3 +294,13 @@ export interface ContextStateRecord {
     l3Budget: number;
     updatedAt: string;
 }
+export interface ProxyRewriteRecord {
+    sessionId: string;
+    rewriteKey: string;
+    /** `null` records an explicit identity pass-through so historical messages are never mutated later. */
+    rewrittenText: string | null;
+    obsId: string | null;
+    rawBytes: number;
+    rewrittenBytes: number;
+    createdAt: string;
+}

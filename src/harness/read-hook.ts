@@ -19,12 +19,15 @@ import { isAbsolute, relative, resolve } from "node:path";
 import type { CodeMeshEngine } from "../engine/index.js";
 import type { ReadLedgerEntry } from "../engine/types.js";
 import { formatTxDiff } from "../format/compact-text.js";
+import { extractShellReadTarget, isWrappableCommand } from "./cmd-wrap.js";
 
 export interface HookOptions {
   /** Minimum requested lines before intercepting duplicate/delta reads (default: 25). */
   minLines?: number;
   /** Max UTF-8 bytes for an inline MVCC delta replacement (default: 4096). */
   maxDeltaBytes?: number;
+  /** Optional path to compiled `dist/cli.js` enabling transparent `PreToolUse(Bash)` command wrapping. */
+  cliBinPath?: string;
 }
 
 type HarnessProtocol = "claude" | "agy";
@@ -36,6 +39,7 @@ interface NormalizedHookEvent {
   cwd?: string;
   toolName?: string;
   rawPath?: string;
+  command?: string;
   reqStart?: number;
   reqEnd?: number;
   /** Actual observed range from PostToolUse (when available, e.g. Claude `tool_response.file`). */
@@ -70,6 +74,7 @@ export function normalizeHookEvent(raw: unknown): NormalizedHookEvent | null {
     const respFile = asObj(toolResp?.file);
 
     const rawPath = asStr(respFile?.filePath) ?? asStr(toolInput?.file_path);
+    const command = asStr(toolInput?.command);
     const offset = asPosInt(toolInput?.offset);
     const limit = asPosInt(toolInput?.limit);
     const reqStart = offset ?? 1;
@@ -89,6 +94,7 @@ export function normalizeHookEvent(raw: unknown): NormalizedHookEvent | null {
       cwd,
       toolName,
       rawPath,
+      command,
       reqStart,
       reqEnd,
       actualStart,
@@ -226,6 +232,48 @@ export function handleReadHook(
   if (ev.event === "PreCompact") {
     engine.clearReadLedger(ev.sessionId);
     setRetryMarker(engine, ev.sessionId, engine.store.getHeadTx(), null);
+    return {};
+  }
+
+  // Transparent Bash test-command wrapping & external shell-read ledger registration (Claude Code)
+  if (ev.protocol === "claude" && ev.toolName === "Bash" && ev.command) {
+    if (ev.event === "PreToolUse" && options.cliBinPath && isWrappableCommand(ev.command)) {
+      const safeBin = options.cliBinPath.replace(/'/g, "'\\''");
+      const safeSid = ev.sessionId.replace(/[^A-Za-z0-9_.:-]/g, "_");
+      return {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "allow",
+          updatedInput: {
+            command: `node '${safeBin}' wrap --session ${safeSid} -- ${ev.command}`,
+          },
+        },
+      };
+    }
+    if (ev.event === "PostToolUse") {
+      const readTarget = extractShellReadTarget(ev.command);
+      if (readTarget) {
+        const rel = toRelPath(engine.projectRoot, readTarget.path);
+        if (rel) {
+          const headTx = engine.syncEngine.ensureSynced();
+          const txFile = engine.store.getFile(rel, headTx);
+          if (txFile) {
+            engine.touchSession(ev.sessionId, headTx);
+            const s = Math.max(1, Math.min(txFile.lineCount, readTarget.lineStart ?? 1));
+            const e = Math.min(txFile.lineCount, Math.max(s, readTarget.lineEnd ?? txFile.lineCount));
+            engine.recordRead({
+              sessionId: ev.sessionId,
+              path: rel,
+              lineStart: s,
+              lineEnd: e,
+              txId: headTx,
+              bodyHash: txFile.fileHash,
+            });
+          }
+        }
+      }
+      return {};
+    }
     return {};
   }
 

@@ -7,7 +7,7 @@
 import { CodeMeshStore } from "./mvcc.js";
 import { SyncEngine, type SyncOptions, type SyncResult } from "./sync.js";
 import type { GcResult, ObservationMeta, ObservationRecord, ObservationSlice, ReadLedgerEntry, SessionRecord, TxDiff } from "./types.js";
-import { ContextManager, type RecordObservationInput } from "../context/index.js";
+import { ContextManager, type CompactionDecision, type CompactionEvalInput, type CompactionPolicyConfig, type RecordObservationInput, type SelectContextInput, type SelectContextOutput } from "../context/index.js";
 import { type AtlasInput, type AtlasOutput } from "../query/atlas.js";
 import { type LocateInput, type LocateOutput } from "../query/locate.js";
 import { type OutlineInput, type OutlineOutput } from "../query/outline.js";
@@ -54,6 +54,8 @@ export declare class CodeMeshEngine {
         grep?: string;
     }): ObservationSlice | null;
     listObservations(sessionId: string, limit?: number): ObservationMeta[];
+    selectContext(input: SelectContextInput): SelectContextOutput;
+    evaluateCompaction(input: CompactionEvalInput, config?: CompactionPolicyConfig): CompactionDecision;
 }
 export * from "./types.js";
 export * from "../context/index.js";

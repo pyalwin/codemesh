@@ -8,17 +8,19 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CodeMeshEngine, } from "./engine/index.js";
+import { CodeMeshEngine, formatSelectedContext, } from "./engine/index.js";
+import { createCodemeshProxyServer } from "./harness/api-proxy.js";
+import { installShims, runWrappedCommand } from "./harness/cmd-wrap.js";
 import { handleReadHook } from "./harness/read-hook.js";
 import { formatAtlas, formatGraph, formatInvestigate, formatLocate, formatNotesList, formatOutline, formatPinResult, formatRead, formatRecordRead, formatTxDiff, formatTxStatus, } from "./format/compact-text.js";
 function readVersion() {
     try {
         const here = dirname(fileURLToPath(import.meta.url));
         const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf-8"));
-        return pkg.version ?? "2.5.0";
+        return pkg.version ?? "2.6.0";
     }
     catch {
-        return "2.5.0";
+        return "2.6.0";
     }
 }
 function printHelp() {
@@ -66,7 +68,16 @@ Usage:
                                                         Pin hash-bound invariant to file or symbol
   codemesh memory list [--path P] [--target T] [--as-of-tx N] [--json]
                                                         List pinned notes with MVCC freshness
-  codemesh hook [--min-lines N]                         Zero-turn MVCC Read-ledger hook (Claude Code & Antigravity stdin JSON)
+  codemesh context select --task STR [--session ID] [--budget N] [--since-tx N] [--no-diff] [--json]
+                                                        Zero-LLM automatic context selector (identifiers + sibling stems + 1-hop calls + MVCC diff)
+  codemesh context should-compact --session ID --current-tokens N --epoch-turns T [--provider anthropic_5m|anthropic_1h|openai] [--horizon N] [--remaining-turns N] [--epoch-base N] [--hard-limit N] [--json]
+                                                        Cache-aware economic compaction decision (zero LLM calls)
+  codemesh wrap [--session ID] [--min-bytes N] -- <cmd...>
+                                                        Execute command transparently, archiving bulky/failing output + linking failing source
+  codemesh shim install [--dir PATH]                    Install transparent PATH shims (pytest, go, cargo, vitest, jest, npx)
+  codemesh proxy [--port N] [--upstream URL] [--provider anthropic|openai] [--session ID] [--no-auto-select]
+                                                        Transparent cache-safe HTTP API reverse proxy with /_codemesh/stats telemetry
+  codemesh hook [--min-lines N]                         Zero-turn MVCC Read/Bash hook (Claude Code & Antigravity stdin JSON)
   codemesh hook config <claude|agy>                     Print ready-to-use hook config JSON for Claude Code or Antigravity
   codemesh gc [--keep-tx N] [--json]                    Horizon-safe MVCC vacuum (respects active sessions)
   codemesh --version | help
@@ -83,6 +94,8 @@ function parseArgs(argv) {
         "no-refs",
         "no-body",
         "no-source",
+        "no-diff",
+        "no-auto-select",
         "expand-class",
         "include-tests",
         "expand-inferred",
@@ -179,10 +192,10 @@ function main() {
                 console.log(JSON.stringify({
                     hooks: {
                         PreToolUse: [
-                            { matcher: "Read", hooks: [{ type: "command", command: selfBin }] },
+                            { matcher: "Read|Bash", hooks: [{ type: "command", command: selfBin }] },
                         ],
                         PostToolUse: [
-                            { matcher: "Read", hooks: [{ type: "command", command: selfBin }] },
+                            { matcher: "Read|Bash", hooks: [{ type: "command", command: selfBin }] },
                         ],
                         PreCompact: [
                             { matcher: "*", hooks: [{ type: "command", command: selfBin }] },
@@ -213,6 +226,7 @@ function main() {
                 const resp = handleReadHook(hookEngine, payload, {
                     minLines: getInt(flags, "min-lines"),
                     maxDeltaBytes: getInt(flags, "max-bytes"),
+                    cliBinPath: join(dirname(fileURLToPath(import.meta.url)), "cli.js"),
                 });
                 console.log(JSON.stringify(resp));
             }
@@ -223,6 +237,58 @@ function main() {
         catch {
             console.log("{}");
         }
+        return;
+    }
+    if (cmd === "proxy") {
+        const projectRoot = process.env.CODEMESH_PROJECT_ROOT || process.cwd();
+        const provider = ((getStr(flags, "provider") ?? "anthropic").toLowerCase());
+        if (provider !== "anthropic" && provider !== "openai") {
+            throw new Error(`Invalid --provider "${provider}" (expected 'anthropic' or 'openai')`);
+        }
+        const defaultUpstream = provider === "openai" ? "https://api.openai.com" : "https://api.anthropic.com";
+        const upstreamBaseUrl = getStr(flags, "upstream") ?? defaultUpstream;
+        const port = getInt(flags, "port") ?? 0;
+        const pricing = getStr(flags, "pricing");
+        const proxyEngine = new CodeMeshEngine({ projectRoot });
+        const proxy = createCodemeshProxyServer(proxyEngine, {
+            upstreamBaseUrl,
+            provider,
+            sessionId: getStr(flags, "session"),
+            autoSelect: !flags.has("no-auto-select"),
+            autoSelectBudget: getInt(flags, "budget"),
+            minCompressBytes: getInt(flags, "min-bytes"),
+            pricing,
+            port,
+        });
+        proxy
+            .start()
+            .then((running) => {
+            const envVar = provider === "openai" ? "OPENAI_BASE_URL" : "ANTHROPIC_BASE_URL";
+            console.log(JSON.stringify({
+                status: "listening",
+                provider,
+                url: running.url,
+                statsUrl: `${running.url}/_codemesh/stats`,
+                envVar,
+                upstreamBaseUrl,
+            }));
+            const shutdown = () => {
+                running
+                    .close()
+                    .catch(() => undefined)
+                    .finally(() => {
+                    proxyEngine.close();
+                    process.exit(0);
+                });
+            };
+            process.once("SIGINT", shutdown);
+            process.once("SIGTERM", shutdown);
+        })
+            .catch((err) => {
+            proxyEngine.close();
+            process.stderr.write(`error: ${err instanceof Error ? err.message : String(err)}\n`);
+            process.exit(1);
+        });
         return;
     }
     const asJson = flags.has("json");
@@ -444,8 +510,51 @@ function main() {
             case "context": {
                 const sub = positionals[1];
                 const sessionId = getStr(flags, "session");
+                if (sub === "select") {
+                    const task = getStr(flags, "task") ?? positionals.slice(2).join(" ").trim();
+                    if (!task)
+                        throw new Error("Usage: codemesh context select --task \"...\" [--session ID] [--budget N] [--since-tx N] [--no-diff]");
+                    const budget = getInt(flags, "budget") ?? getInt(flags, "max-bytes");
+                    const out = engine.selectContext({
+                        task,
+                        sessionId,
+                        budget,
+                        sinceTx: getInt(flags, "since-tx"),
+                        includeDiff: !flags.has("no-diff"),
+                    });
+                    emit(out, formatSelectedContext(out, budget));
+                    break;
+                }
+                if (sub === "should-compact") {
+                    const currentTokens = getInt(flags, "current-tokens");
+                    const epochTurns = getInt(flags, "epoch-turns");
+                    if (currentTokens === undefined || epochTurns === undefined) {
+                        throw new Error("Usage: codemesh context should-compact --session ID --current-tokens N --epoch-turns T [--provider anthropic_5m|anthropic_1h|openai] [--horizon N] [--remaining-turns N] [--epoch-base N] [--hard-limit N]");
+                    }
+                    let estCompacted = getInt(flags, "compacted-tokens");
+                    if (estCompacted === undefined && sessionId) {
+                        estCompacted = engine.context(sessionId).estimateCompactedTokens({
+                            baseOverheadTokens: getInt(flags, "epoch-base") ?? 2500,
+                        });
+                    }
+                    const decision = engine.evaluateCompaction({
+                        currentTokens,
+                        estimatedCompactedTokens: estCompacted ?? 10000,
+                        epochTurns,
+                        remainingTurns: getInt(flags, "remaining-turns"),
+                    }, {
+                        pricing: getStr(flags, "provider") ?? "anthropic_5m",
+                        horizonTurns: getInt(flags, "horizon"),
+                        hardTokenLimit: getInt(flags, "hard-limit"),
+                        floorTokens: getInt(flags, "floor"),
+                        minEpochTurns: getInt(flags, "min-turns"),
+                        maxEpochTurns: getInt(flags, "max-turns"),
+                    });
+                    emit({ ...decision, estimatedCompactedTokens: estCompacted ?? 10000 }, `compact=${decision.shouldCompact} reason=${decision.reason} breakEven=${decision.breakEvenTokens} savings=${(decision.projectedSavingsRatio * 100).toFixed(1)}% (keep=${decision.keepCostUnits} vs compact=${decision.compactCostUnits})`);
+                    break;
+                }
                 if (!sessionId)
-                    throw new Error("Usage: codemesh context <init|add|done|focus|evict|checkpoint|build> --session ID ...");
+                    throw new Error("Usage: codemesh context <init|add|done|focus|evict|checkpoint|build|select|should-compact> --session ID ...");
                 const ctx = engine.context(sessionId);
                 if (sub === "init") {
                     const taskPrompt = getStr(flags, "task") ?? positionals.slice(2).join(" ").trim();
@@ -515,8 +624,41 @@ function main() {
                     emit(built, built.fullText);
                 }
                 else {
-                    throw new Error(`Unknown context subcommand: ${sub ?? ""} (expected init, add, done, focus, evict, checkpoint, or build)`);
+                    throw new Error(`Unknown context subcommand: ${sub ?? ""} (expected init, add, done, focus, evict, checkpoint, build, select, or should-compact)`);
                 }
+                break;
+            }
+            case "wrap": {
+                const command = positionals.slice(1);
+                if (command.length === 0)
+                    throw new Error("Usage: codemesh wrap [--session ID] [--min-bytes N] -- <cmd...>");
+                const sessionId = getStr(flags, "session") ?? process.env.CODEMESH_SESSION ?? "wrap-default";
+                const res = runWrappedCommand(engine, {
+                    command,
+                    sessionId,
+                    minBytes: getInt(flags, "min-bytes"),
+                    maxSummaryBytes: getInt(flags, "max-bytes"),
+                });
+                if (asJson) {
+                    console.log(JSON.stringify(res));
+                }
+                else {
+                    process.stdout.write(res.output);
+                    if (res.output && !res.output.endsWith("\n"))
+                        process.stdout.write("\n");
+                }
+                process.exitCode = res.exitCode;
+                break;
+            }
+            case "shim": {
+                const sub = positionals[1];
+                if (sub !== "install")
+                    throw new Error("Usage: codemesh shim install [--dir PATH]");
+                const home = process.env.HOME || "/tmp";
+                const binDir = getStr(flags, "dir") ?? join(home, ".codemesh", "bin");
+                const cliJsPath = join(dirname(fileURLToPath(import.meta.url)), "cli.js");
+                const installed = installShims(binDir, cliJsPath);
+                emit({ binDir, installed }, `installed ${installed.length} shims in ${binDir}\nAdd to PATH: export PATH="${binDir}:$PATH"`);
                 break;
             }
             case "tx": {

@@ -8,7 +8,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CodeMeshStore } from "./mvcc.js";
 import { SyncEngine } from "./sync.js";
-import { ContextManager } from "../context/index.js";
+import { ContextManager, evaluateCompaction, selectContext, } from "../context/index.js";
 import { queryAtlas } from "../query/atlas.js";
 import { queryLocate } from "../query/locate.js";
 import { queryOutline } from "../query/outline.js";
@@ -104,6 +104,12 @@ export class CodeMeshEngine {
     }
     listObservations(sessionId, limit = 50) {
         return this.context(sessionId).listObservations(limit);
+    }
+    selectContext(input) {
+        return selectContext(this.store, this.syncEngine, this.projectRoot, input);
+    }
+    evaluateCompaction(input, config) {
+        return evaluateCompaction(input, config);
     }
 }
 export * from "./types.js";

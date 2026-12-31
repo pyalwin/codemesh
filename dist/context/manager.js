@@ -413,6 +413,63 @@ export class ContextManager {
             bytes: utf8Bytes(body),
         };
     }
+    /**
+     * Read-only token estimate of a compacted checkpoint plus harness overhead.
+     * Never increments turns, checkpoints, evicts working_set items, or syncs.
+     */
+    estimateCompactedTokens(opts) {
+        const baseOverhead = Math.max(0, opts?.baseOverheadTokens ?? 2500);
+        const state = this.store.getContextState(this.sessionId);
+        if (!state)
+            return baseOverhead;
+        const l1Bytes = utf8Bytes(buildLayer1Text(state));
+        const entries = this.store.listContextEntries(this.sessionId);
+        const entryLines = [];
+        for (const e of entries) {
+            if (e.status === "superseded")
+                continue;
+            entryLines.push(`- [#${e.entryId} ${e.kind}] ${e.content}`);
+        }
+        const evicted = this.store.listWorkingSet(this.sessionId, "evicted");
+        for (const item of evicted) {
+            entryLines.push(`- ${item.target} (${item.path}:L${item.lineStart}-${item.lineEnd} hash:${item.contentHash.slice(0, 8)})`);
+        }
+        const observations = this.store.listObservations(this.sessionId, 20);
+        for (const o of observations) {
+            entryLines.push(`- ${o.obsId} ${o.kind} ${o.summaryJson.status} [${o.rawBytes}B]`);
+        }
+        const rawL2Bytes = Math.max(utf8Bytes(buildLayer2Text(state)), utf8Bytes(entryLines.join("\n")) + 48);
+        const l2Bytes = Math.min(state.l2Budget, rawL2Bytes);
+        let obsUsed = 0;
+        const obsCap = Math.min(Math.floor(state.l3Budget * 0.35), 8192);
+        const recentObs = observations.slice(-4);
+        for (let i = recentObs.length - 1; i >= 0; i--) {
+            const b = utf8Bytes(recentObs[i].summaryText) + 1;
+            if (obsUsed > 0 && obsUsed + b > obsCap)
+                break;
+            obsUsed += b;
+        }
+        let sourceBytes = 0;
+        const activeItems = this.store.listWorkingSet(this.sessionId, "active");
+        for (const item of activeItems) {
+            const diskPath = join(this.projectRoot, item.path);
+            if (!existsSync(diskPath)) {
+                sourceBytes += utf8Bytes(`### ${item.target}\n[file deleted since focus]`) + 2;
+                continue;
+            }
+            const allLines = readFileSync(diskPath, "utf-8").split(/\r?\n/);
+            const endLine = Math.min(allLines.length, item.lineEnd);
+            const startLine = Math.max(1, Math.min(endLine, item.lineStart));
+            const sliceBytes = allLines
+                .slice(startLine - 1, endLine)
+                .reduce((acc, line, idx) => acc + utf8Bytes(`${startLine + idx}: ${line}`) + 1, 0);
+            sourceBytes += utf8Bytes(`### ${item.target} (${item.path}:L${startLine}-${endLine})`) + 1 + sliceBytes + 2;
+            if (sourceBytes + obsUsed >= state.l3Budget)
+                break;
+        }
+        const l3Bytes = Math.min(state.l3Budget, sourceBytes + obsUsed + 128);
+        return Math.ceil((l1Bytes + l2Bytes + l3Bytes) / 3.8) + baseOverhead;
+    }
     build(opts) {
         let state = this.requireState();
         if (opts?.advanceTurn) {

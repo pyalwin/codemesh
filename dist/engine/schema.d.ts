@@ -5,5 +5,5 @@
  * indexes (`WHERE xmax IS NULL`), avoiding untyped JSON extraction.
  */
 import type Database from "better-sqlite3";
-export declare const SCHEMA_VERSION = 4;
+export declare const SCHEMA_VERSION = 5;
 export declare function applySchema(db: Database.Database): void;
