@@ -1,5 +1,7 @@
 """Offline tests for the v2.5 ablation runner. Run with python -m unittest discover -s eval -p test_context_ablation_bench.py."""
+import fcntl
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -13,6 +15,22 @@ def response(cost, outputs, tokens=11000):
                 input_tokens=tokens, total_input_tokens=tokens, cache_creation_input_tokens=0,
                 cache_read_input_tokens=0, elapsed_s=0, models=["stub"], session_id="test",
                 result='{"action":"done"}')
+
+
+class IsolationTests(unittest.TestCase):
+    def test_go_runner_holds_lock_and_rejects_port_collisions(self):
+        with tempfile.TemporaryDirectory() as dest, patch.object(bench, "BENCH_BASE", Path(dest)):
+            def run(cmd, **kwargs):
+                with (Path(dest) / ".gin-test.lock").open("a") as second:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return subprocess.CompletedProcess(cmd, 1, "listen tcp :5150: bind: address already in use", "")
+
+            with patch.object(bench.subprocess, "run", run):
+                with self.assertRaisesRegex(RuntimeError, "port occupied"):
+                    bench.run_repo_tests(Path(dest), ["go", "test", "."])
+            with (Path(dest) / ".gin-test.lock").open("a") as second:
+                fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class AccountingTests(unittest.TestCase):

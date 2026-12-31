@@ -18,9 +18,11 @@ Arms:
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
-import math
 from collections import OrderedDict
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass
+import fcntl
+import math
 from hashlib import sha256
 import json
 import os
@@ -598,8 +600,16 @@ def create_file(root: Path, path: str, content: str) -> tuple[bool, str, int]:
 
 
 def run_repo_tests(root: Path, cmd: list[str], timeout: int = 120) -> tuple[int, str]:
-    res = subprocess.run(cmd, cwd=str(root), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    # Gin's integration suite binds fixed ports even in separate checkouts.
+    # Serialize only Go tests (including grading), leaving model calls independent.
+    gin = cmd[:2] == ["go", "test"]
+    with (BENCH_BASE / ".gin-test.lock").open("a") if gin else nullcontext() as lock:
+        if lock is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        res = subprocess.run(cmd, cwd=str(root), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     raw = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+    if gin and res.returncode and "bind: address already in use" in raw:
+        raise RuntimeError("Gin integration test port occupied. Discard this trial and rerun in isolation.")
     return res.returncode, raw
 
 

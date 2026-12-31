@@ -1,6 +1,6 @@
 # Six-arm context ablation
 
-Run from the repository root with Python 3.10+, a built CodeMesh CLI, ripgrep,
+Run from the repository root on Linux or macOS with Python 3.10+, a built CodeMesh CLI, ripgrep,
 and an authenticated Claude Code CLI. The runner uses disposable working trees
 and disables native Claude tools. It executes repository tests including
 model-authored code. Use an isolated environment with trusted source trees and
@@ -12,7 +12,9 @@ Prepare clean source directories under /tmp/codemesh-oss-bench, with Go on PATH
 and Hono dependencies installed. The pilot used gin-gonic/gin at
 83c3daf63456e7c05774e27678c345cad2f11a8d with Go 1.26.0 and honojs/hono at
 e5918fd32b515eae9fdc6660b2213e301ff51aaf with Vite 8.3.0 and Vitest 5.1.2.
-Use a fresh output directory per trial. The dry run indexes both trees and
+Use a fresh output directory per trial. Parallel runs on the same machine
+share an advisory lock for Gin test commands because upstream integration tests
+bind fixed ports. An external port collision invalidates the run. The dry run indexes both trees and
 checks that the unmodified code passes upstream tests and fails the hidden suite.
 
 ~~~sh
