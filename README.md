@@ -168,7 +168,7 @@ For clients without shell access or long multi-turn sessions (Claude Code, Curso
 | **Observations** | `codemesh obs record \| get \| list` | *(CLI)* | Deterministic multi-framework log/test/build/diff compressor (zero LLM calls) backed by a SQLite archive (`obs-XXXX`) for paged/grep retrieval. |
 | **Context** | `codemesh context init \| add \| done \| focus \| evict \| checkpoint \| build \| select \| should-compact` | *(CLI)* | Three-layer prefix-cache-safe working context (L1 frozen, L2 checkpointed, L3 active source), zero-LLM automatic task-to-symbol selection, and cache-aware break-even compaction decisions. |
 | **Wrap / Shim** | `codemesh wrap -- <cmd...>` / `shim install` | *(CLI)* | Transparent command wrapper and PATH shims that archive bulky/failing test output (`obs-XXXX`) and link failing locations to source spans while preserving exit codes. |
-| **API Proxy** | `codemesh proxy [--provider anthropic\|openai]` | *(HTTP Proxy)* | Zero-dependency reverse proxy with memoized tail-only compression, duplicate read dedup, byte-identical `<codemesh_auto_context>` injection, SSE usage sniffing, and `/_codemesh/stats`. |
+| **API Proxy** | `codemesh proxy [--provider anthropic\|openai]` | *(HTTP Proxy)* | Zero-dependency reverse proxy with memoized tail-only compression of shell/test output only (source reads, searches and edits are always verbatim), live-duplicate read dedup, per-conversation `<codemesh_auto_context>` injection (rebuilt from the current index for every fresh conversation, byte-identical on later turns), SSE usage sniffing, and `/_codemesh/stats`. Compaction decisions are advisory telemetry. |
 | **Atlas** | `codemesh atlas [path]` | `codemesh_atlas` | Canonical module tree, hub files, top symbol spans, inter-module imports, git co-changes, pinned notes. |
 | **Locate** | `codemesh locate -q <q1> -q <q2>` | `codemesh_locate` | Multi-query batched exact + FTS5 + trigram + snapshot-verified body search with fair per-query budgets and honest cap flags. |
 | **Outline** | `codemesh outline <target...>` | `codemesh_outline` | Lossless CAS AST skeleton for 1–8 files or `path:Symbol` targets; `--since-tx` short-circuits unchanged files. |
@@ -261,7 +261,7 @@ src/
 ### Verification & Reproducing Benchmarks
 
 ```bash
-npm run verify                               # TypeScript build + 61 Vitest tests
+npm run verify                               # TypeScript build + 67 Vitest tests
 python3 -m unittest discover -s eval -p test_context_ablation_bench.py
 python3 eval/mvcc_bench.py                   # Deterministic CAS/MVCC micro-benchmark on src/
 python3 eval/dev_workflow_eval.py --help     # Warmup + ABBA 4-turn developer lifecycle benchmark

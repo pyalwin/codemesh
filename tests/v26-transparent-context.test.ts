@@ -229,6 +229,13 @@ describe("v2.6.0 Transparent Cache-Aware Context Engine", () => {
           messages: [
             { role: "user", content: "Fix `GetStringOrDefault` in `src/context.ts`" },
             {
+              role: "assistant",
+              content: [
+                { type: "tool_use", id: "tu_log", name: "Bash", input: { command: "pytest -q" } },
+                { type: "tool_use", id: "tu_r1", name: "Read", input: { file_path: "src/rows.ts" } },
+              ],
+            },
+            {
               role: "user",
               content: [
                 { type: "tool_result", tool_use_id: "tu_log", content: bigLog },
@@ -245,7 +252,7 @@ describe("v2.6.0 Transparent Cache-Aware Context Engine", () => {
       expect(firstUserT1).toContain("<codemesh_auto_context>");
       expect(firstUserT1).toContain("Context.GetString");
 
-      const trT1 = (receivedBodies[0].messages as Array<{ content: Array<{ content: string }> }>)[1].content;
+      const trT1 = (receivedBodies[0].messages as Array<{ content: Array<{ content: string }> }>)[2].content;
       expect(trT1[0].content).toContain("obs-0001");
       expect(trT1[0].content).toContain("Failing Source");
       expect(trT1[0].content.length).toBeLessThan(bigLog.length * 0.4);
@@ -260,12 +267,26 @@ describe("v2.6.0 Transparent Cache-Aware Context Engine", () => {
           messages: [
             { role: "user", content: "Fix `GetStringOrDefault` in `src/context.ts`" },
             {
+              role: "assistant",
+              content: [
+                { type: "tool_use", id: "tu_log", name: "Bash", input: { command: "pytest -q" } },
+                { type: "tool_use", id: "tu_r1", name: "Read", input: { file_path: "src/rows.ts" } },
+              ],
+            },
+            {
               role: "user",
               content: [
                 { type: "tool_result", tool_use_id: "tu_log", content: bigLog },
                 { type: "tool_result", tool_use_id: "tu_r1", content: bigRead },
-                { type: "tool_result", tool_use_id: "tu_r2", content: bigRead },
               ],
+            },
+            {
+              role: "assistant",
+              content: [{ type: "tool_use", id: "tu_r2", name: "Read", input: { file_path: "src/rows.ts" } }],
+            },
+            {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "tu_r2", content: bigRead }],
             },
           ],
         }),
@@ -273,10 +294,11 @@ describe("v2.6.0 Transparent Cache-Aware Context Engine", () => {
 
       const firstUserT2 = (receivedBodies[1].messages as Array<{ content: string }>)[0].content;
       expect(firstUserT2).toBe(firstUserT1);
-      const trT2 = (receivedBodies[1].messages as Array<{ content: Array<{ content: string }> }>)[1].content;
+      const msgsT2 = receivedBodies[1].messages as Array<{ content: Array<{ content: string }> }>;
+      const trT2 = msgsT2[2].content;
       expect(trT2[0].content).toBe(trT1[0].content);
       expect(trT2[1].content).toBe(bigRead);
-      expect(trT2[2].content).toContain("duplicate read");
+      expect(msgsT2[4].content[0].content).toContain("duplicate read");
 
       const stats = (await (await fetch(`${proxy.url}/_codemesh/stats`)).json()) as {
         requests: number;
@@ -307,11 +329,19 @@ describe("v2.6.0 Transparent Cache-Aware Context Engine", () => {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             model: "gpt-test",
-            input: [{ type: "function_call_output", call_id: "c1", output: bigLog }],
+            input: [
+              {
+                type: "function_call",
+                call_id: "c1",
+                name: "shell",
+                arguments: JSON.stringify({ command: ["bash", "-lc", "pytest -q"] }),
+              },
+              { type: "function_call_output", call_id: "c1", output: bigLog },
+            ],
           }),
         });
         const oaiInput = receivedBodies[2].input as Array<{ output: string }>;
-        expect(oaiInput[0].output).toContain("obs-0001");
+        expect(oaiInput[1].output).toContain("obs-0001");
       } finally {
         await oaiProxy.close();
       }
@@ -413,11 +443,11 @@ describe("v2.6.0 Transparent Cache-Aware Context Engine", () => {
       expect((statSync(p).mode & 0o111) !== 0).toBe(true);
     }
 
-    // 6. CLI version reports 2.6.0
+    // 6. CLI version reports 2.6.1
     const ver = execFileSync(process.execPath, [join(process.cwd(), "dist", "cli.js"), "--version"], {
       encoding: "utf-8",
     }).trim();
-    expect(ver).toBe("codemesh 2.6.0");
+    expect(ver).toBe("codemesh 2.6.1");
   });
 
   it("selectContext resolves multi-file Context collisions via counterpart affinity and consensus, and never records undelivered lines", () => {

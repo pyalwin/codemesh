@@ -15,6 +15,11 @@
  * With Anthropic 5m caching (r_write = 1.25, r_read = 0.10) and K = 8 turns,
  * a 10K-token checkpoint requires N >= ~24.4K tokens before compacting saves money.
  * Compacting below that threshold *increases* total spend.
+ *
+ * Invariant (v2.6.1): every compaction except `hard_limit` requires
+ * `N >= floorTokens` and `compactCost < keepCost` over the effective horizon
+ * `min(horizonTurns, remainingTurns)`. `hard_limit` is a capacity guard, not an
+ * economic decision.
  */
 export type CachePricingPreset = "anthropic_5m" | "anthropic_1h" | "openai";
 export interface CachePricingModel {
@@ -29,7 +34,7 @@ export interface CompactionPolicyConfig {
     horizonTurns?: number;
     /** Minimum turns elapsed in current epoch before economic compaction. Default: 5. */
     minEpochTurns?: number;
-    /** Maximum turns in one epoch before forced turn-limit compaction (if grown). Default: 24. */
+    /** Maximum turns in one epoch before turn-limit compaction (only if grown, above floor, and cheaper than staying cached). Default: 24. */
     maxEpochTurns?: number;
     /** Floor token count below which economic compaction will not trigger. Default: 24000. */
     floorTokens?: number;

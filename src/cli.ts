@@ -42,9 +42,9 @@ function readVersion(): string {
   try {
     const here = dirname(fileURLToPath(import.meta.url));
     const pkg = JSON.parse(readFileSync(join(here, "..", "package.json"), "utf-8")) as { version?: string };
-    return pkg.version ?? "2.6.0";
+    return pkg.version ?? "2.6.1";
   } catch {
-    return "2.6.0";
+    return "2.6.1";
   }
 }
 

@@ -15,6 +15,11 @@
  * With Anthropic 5m caching (r_write = 1.25, r_read = 0.10) and K = 8 turns,
  * a 10K-token checkpoint requires N >= ~24.4K tokens before compacting saves money.
  * Compacting below that threshold *increases* total spend.
+ *
+ * Invariant (v2.6.1): every compaction except `hard_limit` requires
+ * `N >= floorTokens` and `compactCost < keepCost` over the effective horizon
+ * `min(horizonTurns, remainingTurns)`. `hard_limit` is a capacity guard, not an
+ * economic decision.
  */
 export const CACHE_PRICING_PRESETS = {
     anthropic_5m: { cacheReadRatio: 0.1, cacheWriteRatio: 1.25, uncachedRatio: 1.0 },
@@ -69,7 +74,13 @@ export function evaluateCompaction(input, config = {}) {
         shouldCompact = true;
         reason = "economic_breakeven";
     }
-    else if (input.epochTurns >= maxEpochTurns && C > 0 && N > C * 1.4) {
+    else if (input.epochTurns >= maxEpochTurns &&
+        C > 0 &&
+        N > C * 1.4 &&
+        N >= floorTokens &&
+        compactCostUnits < keepCostUnits) {
+        // Long epoch: compact even if projected savings are below minSavingsRatio, but never below the
+        // floor and never when compaction is more expensive than staying cached over the effective horizon.
         shouldCompact = true;
         reason = "turn_limit";
     }
